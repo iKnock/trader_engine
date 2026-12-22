@@ -29,12 +29,11 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run unit & anti-leakage test suite
-        run: pytest -v
+        run: python -m pytest -v
 
       - name: Run end-to-end offline CSV smoke test
         run: |
           MPLBACKEND=Agg python app.py \
-            --source csv \
-            --fee-bps 5 \
-            --slippage-bps 2 \
-            --save-chart /tmp/equity_curves.png
+            --config configs/btc_eur_15m.yaml \
+            --save-chart /tmp/equity_curves.png \
+            --save-report /tmp/kpi_report.json

@@ -1,0 +1,28 @@
+data:
+  source: csv
+  exchange: binance
+  symbol: BTC/EUR
+  file_name: BTC_euro_15_test.csv
+  timeframe: 15m
+  asset_class: crypto
+
+backtest:
+  strategies:
+    - all
+  fee_bps: 5.0
+  slippage_bps: 2.0
+  rf: 0.025
+  walk_forward: true
+
+risk:
+  max_order_notional: 250.0
+  max_position_pct: 0.25
+  max_daily_loss_pct: 0.03
+  max_drawdown_pct: 0.10
+  risk_per_trade_pct: 0.01
+
+execution:
+  mode: paper
+  initial_capital: 10000.0
+  db_path: artifacts/paper_trading.db
+  require_manual_approval: true

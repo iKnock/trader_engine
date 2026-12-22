@@ -1,0 +1,23 @@
+services:
+  questdb:
+    image: questdb/questdb:latest
+    ports:
+      - "9000:9000"
+      - "8812:8812"
+    volumes:
+      - questdb_data:/var/lib/questdb
+
+  trader_engine:
+    build: .
+    depends_on:
+      - questdb
+    environment:
+      - QUESTDB_HOST=http://questdb:9000
+      - TRADER_DATA_SOURCE=csv
+      # Live trading is OFF by default. Never set TRADER_ALLOW_LIVE_ORDERS unless intentionally arming real money.
+    volumes:
+      - ./artifacts:/app/artifacts
+    command: ["python", "app.py", "--config", "configs/btc_eur_15m.yaml", "--save-report", "artifacts/report.json"]
+
+volumes:
+  questdb_data:

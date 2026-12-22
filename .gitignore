@@ -130,3 +130,8 @@ dmypy.json
 
 
 .idea
+
+# Runtime artifacts & kill switch
+artifacts/
+.kill_switch
+*.db
