@@ -1,109 +1,110 @@
 import numpy as np
 import pandas as pd
-import copy
 
 
 def macd(data_f, a=12, b=26, c=9):
-    """function to calculate MACD
-       typical values a(fast moving average) = 12; 
-                      b(slow moving average) =26; 
-                      c(signal line ma window) =9"""
+    """Calculate MACD and signal line (default fast=12, slow=26, signal=9)."""
     df = data_f.copy()
-    df["ma_fast"] = df["CLOSE"].ewm(span=a, min_periods=a).mean()
-    df["ma_slow"] = df["CLOSE"].ewm(span=b, min_periods=b).mean()
-    df["macd"] = df["ma_fast"] - df["ma_slow"]
+    ma_fast = df["CLOSE"].ewm(span=a, min_periods=a).mean()
+    ma_slow = df["CLOSE"].ewm(span=b, min_periods=b).mean()
+    df["macd"] = ma_fast - ma_slow
     df["signal"] = df["macd"].ewm(span=c, min_periods=c).mean()
-    return df.loc[:, ["macd", "signal"]]  # : means all and loc accept the rows and col as param
+    return df.loc[:, ["macd", "signal"]]
 
 
 def atr(data_f, n=20):
-    "function to calculate True Range and Average True Range"
+    """Calculate True Range and Average True Range."""
     df = data_f.copy()
-    df["H-L"] = df["HIGH"] - df["LOW"]
-    df["H-PC"] = abs(df["HIGH"] - df["CLOSE"].shift(1))
-    df["L-PC"] = abs(df["LOW"] - df["CLOSE"].shift(1))
-    df["TR"] = df[["H-L", "H-PC", "L-PC"]].max(axis=1, skipna=False)
-    df["ATR"] = df["TR"].ewm(com=n, min_periods=n).mean()
-    return df["ATR"]
+    h_l = df["HIGH"] - df["LOW"]
+    h_pc = (df["HIGH"] - df["CLOSE"].shift(1)).abs()
+    l_pc = (df["LOW"] - df["CLOSE"].shift(1)).abs()
+    tr = pd.concat([h_l, h_pc, l_pc], axis=1).max(axis=1, skipna=False)
+    return tr.ewm(com=n, min_periods=n).mean().rename("ATR")
 
 
 def boll_band(data_f, n=14):
-    "function to calculate Bollinger Band"
+    """Calculate Bollinger Bands (MB, UB, LB, BB_Width)."""
     df = data_f.copy()
+    rolling_std = df["CLOSE"].rolling(n).std(ddof=0)
     df["MB"] = df["CLOSE"].rolling(n).mean()
-    df["UB"] = df["MB"] + 2 * df["CLOSE"].rolling(n).std(ddof=0)  # ddof is the degree of freedom
-    df["LB"] = df["MB"] - 2 * df["CLOSE"].rolling(n).std(ddof=0)
+    df["UB"] = df["MB"] + 2 * rolling_std
+    df["LB"] = df["MB"] - 2 * rolling_std
     df["BB_Width"] = df["UB"] - df["LB"]
     return df[["MB", "UB", "LB", "BB_Width"]]
 
 
 def adx(data_f, n=20):
-    "function to calculate ADX"
+    """Calculate Average Directional Index (ADX) with zero-division guards."""
     df = data_f.copy()
-    df["ATR"] = atr(data_f, n)  # for the formulas used refer trading view doc
-    df["upmove"] = df["HIGH"] - df["HIGH"].shift(1)
-    df["downmove"] = df["LOW"].shift(1) - df["LOW"]
-    df["+dm"] = np.where((df["upmove"] > df["downmove"]) & (df["upmove"] > 0), df["upmove"], 0)
-    df["-dm"] = np.where((df["downmove"] > df["upmove"]) & (df["downmove"] > 0), df["downmove"], 0)
-    df["+di"] = 100 * (df["+dm"] / df["ATR"]).ewm(alpha=1 / n, min_periods=n).mean()
-    df["-di"] = 100 * (df["-dm"] / df["ATR"]).ewm(alpha=1 / n, min_periods=n).mean()
-    df["ADX"] = 100 * abs((df["+di"] - df["-di"]) / (df["+di"] + df["-di"])).ewm(alpha=1 / n, min_periods=n).mean()
-    return df["ADX"]
+    atr_series = atr(df, n).replace(0, np.nan)
+    upmove = df["HIGH"] - df["HIGH"].shift(1)
+    downmove = df["LOW"].shift(1) - df["LOW"]
+    plus_dm = np.where((upmove > downmove) & (upmove > 0), upmove, 0.0)
+    minus_dm = np.where((downmove > upmove) & (downmove > 0), downmove, 0.0)
+
+    plus_di = 100.0 * (pd.Series(plus_dm, index=df.index) / atr_series).ewm(alpha=1 / n, min_periods=n).mean()
+    minus_di = 100.0 * (pd.Series(minus_dm, index=df.index) / atr_series).ewm(alpha=1 / n, min_periods=n).mean()
+
+    di_sum = (plus_di + minus_di).replace(0, np.nan)
+    dx = 100.0 * ((plus_di - minus_di).abs() / di_sum)
+    return dx.ewm(alpha=1 / n, min_periods=n).mean().rename("ADX")
 
 
 def rsi(data_f, n=14):
-    "function to calculate RSI"
-    df = data_f.copy()
-    df["change"] = df["CLOSE"] - df["CLOSE"].shift(1)
-    df["gain"] = np.where(df["change"] >= 0, df["change"], 0)  # numpy .where is like if else
-    df["loss"] = np.where(df["change"] < 0, -1 * df["change"], 0)
-    df["avgGain"] = df["gain"].ewm(alpha=1 / n, min_periods=n).mean()
-    df["avgLoss"] = df["loss"].ewm(alpha=1 / n, min_periods=n).mean()
-    df["rs"] = df["avgGain"] / df["avgLoss"]
-    df["rsi"] = 100 - (100 / (1 + df["rs"]))
-    return df["rsi"]
+    """Calculate Relative Strength Index (RSI) with zero-loss guard."""
+    change = data_f["CLOSE"].diff()
+    gain = change.clip(lower=0.0)
+    loss = (-change).clip(lower=0.0)
+    avg_gain = gain.ewm(alpha=1 / n, min_periods=n).mean()
+    avg_loss = loss.ewm(alpha=1 / n, min_periods=n).mean()
+
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    rsi_series = 100.0 - (100.0 / (1.0 + rs))
+    # When avg_loss == 0 and avg_gain > 0, RSI is 100; when both are 0 (flat), RSI is 50
+    both_zero = (avg_gain == 0) & (avg_loss == 0)
+    only_loss_zero = (avg_loss == 0) & (avg_gain > 0)
+    rsi_series = rsi_series.mask(only_loss_zero, 100.0).mask(both_zero, 50.0)
+    return rsi_series.rename("rsi")
 
 
-def calc_append_macd(DF):
-    df = DF.copy()
-    df_macd = pd.DataFrame(macd(df))
-    df = df.assign(MACD=pd.Series(df_macd["macd"]).values, Signal=pd.Series(df_macd["signal"]).values)
+def calc_append_macd(df_in):
+    df = df_in.copy()
+    df_macd = macd(df)
+    df["MACD"] = df_macd["macd"]
+    df["Signal"] = df_macd["signal"]
     return df
 
 
-def calc_append_atr(DF, n=14):
-    df = DF.copy()
-    df_atr = pd.DataFrame(atr(df, n))
-    df = df.assign(ATR=pd.Series(df_atr['ATR']).values)
+def calc_append_atr(df_in, n=14):
+    df = df_in.copy()
+    df["ATR"] = atr(df, n)
     return df
 
 
-def calc_append_bb(DF):
-    df = DF.copy()
-    df_boll_band = pd.DataFrame(boll_band(df))
-    df = df.assign(MB=pd.Series(df_boll_band['MB']).values,
-                   UB=pd.Series(df_boll_band['UB']).values,
-                   LB=pd.Series(df_boll_band['LB']).values,
-                   BB_Width=pd.Series(df_boll_band['BB_Width']).values)
+def calc_append_bb(df_in):
+    df = df_in.copy()
+    df_bb = boll_band(df)
+    df["MB"] = df_bb["MB"]
+    df["UB"] = df_bb["UB"]
+    df["LB"] = df_bb["LB"]
+    df["BB_Width"] = df_bb["BB_Width"]
     return df
 
 
-def calc_append_adx(DF):
-    df = DF.copy()
-    df_adx = pd.DataFrame(adx(df))
-    df = df.assign(ADX=pd.Series(df_adx['ADX']).values)
+def calc_append_adx(df_in):
+    df = df_in.copy()
+    df["ADX"] = adx(df)
     return df
 
 
-def calc_append_rsi(DF):
-    df = DF.copy()
-    df_rsi = pd.DataFrame(rsi(df))
-    df = df.assign(RSI=pd.Series(df_rsi['rsi']).values)
+def calc_append_rsi(df_in):
+    df = df_in.copy()
+    df["RSI"] = rsi(df)
     return df
 
 
-def calc_and_add_indicators(DF):
-    df = copy.deepcopy(DF)
+def calc_and_add_indicators(df_in):
+    df = df_in.copy()
     df = calc_append_macd(df)
     df = calc_append_atr(df)
     df = calc_append_bb(df)

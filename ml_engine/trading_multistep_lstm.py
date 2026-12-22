@@ -1,220 +1,156 @@
-import extract_and_load.load_data as ld
-import ml_engine.trading_neural_nets as nn
+import logging
+from math import sqrt
 
-from pandas import DataFrame
-from pandas import Series
-from pandas import concat
-from pandas import read_csv
-
-from tensorflow.keras.layers import LSTM, Dense
-from tensorflow.keras.models import Sequential
-
+from matplotlib import pyplot
+import numpy as np
+from pandas import DataFrame, Series, concat
 from sklearn.metrics import mean_squared_error
 from sklearn.preprocessing import MinMaxScaler
-from math import sqrt
-from matplotlib import pyplot
-from numpy import array
+from tensorflow.keras.layers import Dense, LSTM
+from tensorflow.keras.models import Sequential
+
+import extract_and_load.load_data as ld
+
+logger = logging.getLogger(__name__)
 
 
-# convert time series into supervised learning problem
 def series_to_supervised(data, n_in=1, n_out=1, dropnan=True):
-    n_vars = 1 if type(data) is list else data.shape[1]
+    """Convert a time series into a supervised learning DataFrame."""
+    n_vars = 1 if isinstance(data, list) else data.shape[1]
     df = DataFrame(data)
-    cols, names = list(), list()
-    # input sequence (t-n, ... t-1)
+    cols, names = [], []
     for i in range(n_in, 0, -1):
         cols.append(df.shift(i))
-        names += [('var%d(t-%d)' % (j + 1, i)) for j in range(n_vars)]
-    # forecast sequence (t, t+1, ... t+n)
+        names += [f"var{j + 1}(t-{i})" for j in range(n_vars)]
     for i in range(0, n_out):
         cols.append(df.shift(-i))
         if i == 0:
-            names += [('var%d(t)' % (j + 1)) for j in range(n_vars)]
+            names += [f"var{j + 1}(t)" for j in range(n_vars)]
         else:
-            names += [('var%d(t+%d)' % (j + 1, i)) for j in range(n_vars)]
-    # put it all together
+            names += [f"var{j + 1}(t+{i})" for j in range(n_vars)]
     agg = concat(cols, axis=1)
     agg.columns = names
-    # drop rows with NaN values
     if dropnan:
         agg.dropna(inplace=True)
     return agg
 
 
-# create a differenced series
 def difference(dataset, interval=1):
-    diff = list()
-    for i in range(interval, len(dataset)):
-        value = dataset[i] - dataset[i - interval]
-        diff.append(value)
-    return Series(diff)
+    """Compute first-order differenced series."""
+    arr = np.asarray(dataset, dtype=float)
+    return Series(arr[interval:] - arr[:-interval])
 
 
-# transform series into train and test sets for supervised learning
 def prepare_data(series, n_test, n_lag, n_seq):
-    # extract raw values
-    raw_values = series.values
-    # transform data to be stationary
-    diff_series = difference(raw_values, 1)
-    diff_values = diff_series.values
-    diff_values = diff_values.reshape(len(diff_values), 1)
-    # rescale values to -1, 1
+    """Prepare differenced, leak-free scaled train/test sets for multi-step LSTM forecasting."""
+    raw_values = series.astype(float).to_numpy()
+    diff_values = difference(raw_values, 1).to_numpy().reshape(-1, 1)
+
+    supervised_raw = series_to_supervised(diff_values, n_lag, n_seq).to_numpy()
+    if n_test >= len(supervised_raw):
+        raise ValueError(f"n_test ({n_test}) must be smaller than supervised sample count ({len(supervised_raw)})")
+
+    train_raw = supervised_raw[:-n_test]
+    test_raw = supervised_raw[-n_test:]
+
+    # Fit scaler strictly on training differences to avoid look-ahead leakage
     scaler = MinMaxScaler(feature_range=(-1, 1))
-    scaled_values = scaler.fit_transform(diff_values)
-    scaled_values = scaled_values.reshape(len(scaled_values), 1)
-    # transform into supervised learning problem X, y
-    supervised = series_to_supervised(scaled_values, n_lag, n_seq)
-    supervised_values = supervised.values
-    # split into train and test sets
-    train, test = supervised_values[0:-n_test], supervised_values[-n_test:]
+    scaler.fit(train_raw.reshape(-1, 1))
+
+    train = scaler.transform(train_raw.reshape(-1, 1)).reshape(train_raw.shape)
+    test = scaler.transform(test_raw.reshape(-1, 1)).reshape(test_raw.shape)
     return scaler, train, test
 
 
-# fit an LSTM network to training data
 def fit_lstm(train, n_lag, n_seq, n_batch, nb_epoch, n_neurons):
-    # reshape training into [samples, timesteps, features]
     X, y = train[:, 0:n_lag], train[:, n_lag:]
     X = X.reshape(X.shape[0], 1, X.shape[1])
-    print(X)
-    # design network
+
     model = Sequential()
     model.add(LSTM(n_neurons, batch_input_shape=(n_batch, X.shape[1], X.shape[2]), stateful=True))
     model.add(Dense(y.shape[1]))
-    model.compile(loss='mean_squared_error', optimizer='adam')
-    # fit network
-    for i in range(nb_epoch):
+    model.compile(loss="mean_squared_error", optimizer="adam")
+
+    for epoch in range(nb_epoch):
         model.fit(X, y, epochs=1, batch_size=n_batch, verbose=0, shuffle=False)
         model.reset_states()
-        print("======================================================")
-        print(i)
+        logger.debug("Completed epoch %d/%d", epoch + 1, nb_epoch)
     return model
 
 
-# make one forecast with an LSTM,
 def forecast_lstm(model, X, n_batch):
-    # reshape input pattern to [samples, timesteps, features]
-    X = X.reshape(1, 1, len(X))
-    # make forecast
-    forecast = model.predict(X, batch_size=n_batch)
-    # convert to array
-    return [x for x in forecast[0, :]]
+    X_in = X.reshape(1, 1, len(X))
+    forecast = model.predict(X_in, batch_size=n_batch, verbose=0)
+    return [float(x) for x in forecast[0, :]]
 
 
-# evaluate the persistence model
 def make_forecasts(model, n_batch, train, test, n_lag, n_seq):
-    forecasts = list()
+    forecasts = []
     for i in range(len(test)):
-        X, y = test[i, 0:n_lag], test[i, n_lag:]
-        # make forecast
-        forecast = forecast_lstm(model, X, n_batch)
-        # store the forecast
-        forecasts.append(forecast)
+        X = test[i, 0:n_lag]
+        forecasts.append(forecast_lstm(model, X, n_batch))
     return forecasts
 
 
-# invert differenced forecast
 def inverse_difference(last_ob, forecast):
-    # invert first forecast
-    inverted = list()
-    inverted.append(forecast[0] + last_ob)
-    # propagate difference forecast using inverted first value
+    inverted = [float(forecast[0] + last_ob)]
     for i in range(1, len(forecast)):
-        inverted.append(forecast[i] + inverted[i - 1])
+        inverted.append(float(forecast[i] + inverted[i - 1]))
     return inverted
 
 
-# inverse data transform on forecasts
 def inverse_transform(series, forecasts, scaler, n_test):
-    inverted = list()
-    for i in range(len(forecasts)):
-        # create array from forecast
-        forecast = array(forecasts[i])
-        forecast = forecast.reshape(1, len(forecast))
-        # invert scaling
-        inv_scale = scaler.inverse_transform(forecast)
-        inv_scale = inv_scale[0, :]
-        # invert differencing
+    inverted = []
+    for i, fc in enumerate(forecasts):
+        arr = np.array(fc, dtype=float).reshape(-1, 1)
+        inv_scale = scaler.inverse_transform(arr).ravel()
         index = len(series) - n_test + i - 1
-        last_ob = series.values[index]
-        inv_diff = inverse_difference(last_ob, inv_scale)
-        # store
-        inverted.append(inv_diff)
+        last_ob = float(series.iloc[index])
+        inverted.append(inverse_difference(last_ob, inv_scale))
     return inverted
 
 
-# evaluate the RMSE for each forecast time step
 def evaluate_forecasts(test, forecasts, n_lag, n_seq):
+    rmses = []
     for i in range(n_seq):
         actual = [row[i] for row in test]
         predicted = [forecast[i] for forecast in forecasts]
         rmse = sqrt(mean_squared_error(actual, predicted))
-        print('t+%d RMSE: %f' % ((i + 1), rmse))
+        logger.info("t+%d RMSE: %.6f", i + 1, rmse)
+        rmses.append(rmse)
+    return rmses
 
 
-# plot the forecasts in the context of the original dataset
-def plot_forecasts(series, forecasts, n_test):
-    # plot the entire dataset in blue
+def plot_forecasts(series, forecasts, n_test, show=True):
     pyplot.plot(series.values)
-    # plot the forecasts in red
-    for i in range(len(forecasts)):
+    for i, fc in enumerate(forecasts):
         off_s = len(series) - n_test + i - 1
-        off_e = off_s + len(forecasts[i]) + 1
-        xaxis = [x for x in range(off_s, off_e)]
-        yaxis = [series.values[off_s]] + forecasts[i]
-        pyplot.plot(xaxis, yaxis, color='red')
-    # show the plot
-    pyplot.show()
+        off_e = off_s + len(fc) + 1
+        xaxis = list(range(off_s, off_e))
+        yaxis = [series.values[off_s]] + fc
+        pyplot.plot(xaxis, yaxis, color="red")
+    if show:
+        pyplot.show()
 
 
-def run():
+def run(n_lag=1, n_seq=3, n_test=None, n_epochs=20, n_batch=1, n_neurons=1, show_plots=False):
     df = ld.load_data()
-    df = df.iloc[:, [3]]
+    ds_series = Series(df["CLOSE"], index=df.index)
+    n_test = n_test or max(10, int(0.2 * len(ds_series)))
 
-    ds_series = Series(df['CLOSE'], index=df.index)
-
-    # configure
-    n_lag = 1
-    n_seq = 3
-    n_test = 4000
-    n_epochs = 20
-    n_batch = 1
-    n_neurons = 1
-    # prepare data
     scaler, train, test = prepare_data(ds_series, n_test, n_lag, n_seq)
-    # fit model
     model = fit_lstm(train, n_lag, n_seq, n_batch, n_epochs, n_neurons)
-    # make forecasts
     forecasts = make_forecasts(model, n_batch, train, test, n_lag, n_seq)
-    # inverse transform forecasts and test
-    forecasts_original = inverse_transform(ds_series, forecasts, scaler, n_test + 2)
-    actual = [row[n_lag:] for row in test]
-    actual = inverse_transform(ds_series, actual, scaler, n_test + 2)
-    # evaluate forecasts
-    evaluate_forecasts(actual, forecasts_original, n_lag, n_seq)
-    # plot forecasts
-    plot_forecasts(ds_series, forecasts_original, n_test + 2)
+
+    offset = n_test + n_seq - 1
+    forecasts_original = inverse_transform(ds_series, forecasts, scaler, offset)
+    actual = inverse_transform(ds_series, [row[n_lag:] for row in test], scaler, offset)
+    rmses = evaluate_forecasts(actual, forecasts_original, n_lag, n_seq)
+    if show_plots:
+        plot_forecasts(ds_series, forecasts_original, offset, show=True)
+    return rmses
 
 
-def my_method(train, test):
-    new_model, x, y = nn.create_lstm_modle_multi_var(train)
-    history = nn.train_data(new_model, x, y)
-
-    # reshape training into [samples, timesteps, features]
-    x_test, y_test = test[:, [0, 1]], test[:, [2, 3]]
-    x_test = x_test.reshape(x_test.shape[0], 1, x_test.shape[1])
-
-    prediction_df = new_model.predict(x_test)
-    prediction_df = nn.format_prediction_data(prediction_df)
-
-    test_predicted = []
-
-    for i in prediction_df:
-        test_predicted.append(i[0][0])
-
-    pyplot.figure(figsize=(20, 10))
-    # pyplot.plot(x[:,0])
-    pyplot.plot(prediction_df['predictions'])
-    pyplot.pause(20)
-
-# if __name__ == '__main__':
-#     run()
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    run()

@@ -1,31 +1,27 @@
+from datetime import datetime as dt, timezone as tz
+
+import extract_and_load.load_data as ld
 import transformer.indicators as indicators
 import transformer.renko as rnk
-import extract_and_load.load_data as ld
 import utility.constants as const
 import utility.util as util
-import pandas as pd
-from datetime import datetime as dt, timezone as tz, timedelta as td
 
 
 def cal_indicators(data_f):
-    df = data_f.copy()
-    df_with_indicator = pd.DataFrame(indicators.calc_and_add_indicators(df))
-    return df_with_indicator
+    return indicators.calc_and_add_indicators(data_f.copy())
 
 
-def generate_renko(data_f):
-    df = data_f.copy()
-    return rnk.renko_data(df, 5)
+def generate_renko(data_f, brick_size=5):
+    return rnk.renko_data(data_f.copy(), brick_size=brick_size)
 
 
-if __name__ == '__main__':
-    ohclv_df = ld.load_data()
-
-    now_str = dt.utcnow().strftime('%Y-%m-%d %H:%M:%S')
-    df_filtered = ld.filter_df_by_interval(ohclv_df, const.since, now_str)
+if __name__ == "__main__":
+    ohlcv_df = ld.load_data()
+    now_str = dt.now(tz.utc).strftime("%Y-%m-%d %H:%M:%S")
+    df_filtered = ld.filter_df_by_interval(ohlcv_df, const.since, now_str)
     df_filtered = util.convert_df_timezone(df_filtered)
 
     df_with_indicators = cal_indicators(df_filtered)
-    renok_data = generate_renko(df_filtered)
-
-    print(df_with_indicators)
+    renko_df = generate_renko(df_filtered)
+    print(df_with_indicators.tail())
+    print(renko_df.tail())

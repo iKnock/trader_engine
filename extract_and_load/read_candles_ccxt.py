@@ -1,211 +1,139 @@
-import os
-from pathlib import Path
-import sys
 import csv
+import logging
+import os
+import time
+from datetime import datetime as dt, timedelta as td, timezone as tz
+from pathlib import Path
+
 import requests
-import utility.util as util
+
 import utility.constants as const
-from datetime import datetime as dt, timezone as tz, timedelta as td
+import utility.util as util
 
-# -----------------------------------------------------------------------------
+logger = logging.getLogger(__name__)
 
-root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(''))))
-sys.path.append(root + '/codes/TRADER-ENGINE/trader_engine')
-
-
-# -----------------------------------------------------------------------------
 
 def retry_fetch_ohlcv(exchange, max_retries, symbol, timeframe, since, limit):
-    num_retries = 0
-    try:
-        num_retries += 1
-        ohlcv = exchange.fetch_ohlcv(symbol, timeframe, since, limit)
-        # print('Fetched', len(ohlcv), symbol, 'candles from', exchange.iso8601 (ohlcv[0][0]), 'to', exchange.iso8601 (ohlcv[-1][0]))
-        return ohlcv
-    except Exception:
-        if num_retries > max_retries:
-            raise  # Exception('Failed to fetch', timeframe, symbol, 'OHLCV in', max_retries, 'attempts')
+    """Fetch OHLCV candles from CCXT exchange with exponential backoff retries."""
+    last_error = None
+    for attempt in range(1, max(1, max_retries) + 1):
+        try:
+            ohlcv = exchange.fetch_ohlcv(symbol, timeframe, since, limit)
+            return ohlcv
+        except Exception as exc:
+            last_error = exc
+            logger.warning(
+                "Attempt %d/%d failed fetching %s %s OHLCV: %s",
+                attempt,
+                max_retries,
+                symbol,
+                timeframe,
+                exc,
+            )
+            if attempt < max_retries:
+                time.sleep(min(2 ** (attempt - 1), 10))
+    raise RuntimeError(
+        f"Failed to fetch {timeframe} {symbol} OHLCV after {max_retries} attempts"
+    ) from last_error
 
 
 def scrape_ohlcv(exchange, max_retries, symbol, timeframe, since, limit):
-    now = dt.now()
-    opti_limit = 1000
-    day_unit_val = 0
-    candle_size = int(timeframe[:-1])
+    """Paginate backward from now until `since` (ms epoch) in chunks of up to 1000 candles."""
+    now = dt.now(tz.utc)
+    opti_limit = min(1000, max(1, int(limit))) if limit else 1000
+    tf_minutes = util.timeframe_to_minutes(timeframe)
+    dur_in_days = (opti_limit * tf_minutes) / 1440.0
 
-    if const.candle_unit == 'hr':
-        day_unit_val = 24
-    elif const.candle_unit == 'min':
-        day_unit_val = 1440
-
-    dur_in_days = (opti_limit * candle_size) / day_unit_val
-
-    fetc_since = now - td(dur_in_days)
-
-    # convert since from string to milliseconds integer if needed
-    fet_sin_str = fetc_since.strftime("%Y-%m-%d %H:%M:%S")
-    fetc_since = exchange.parse8601(fet_sin_str)
+    fetch_since_dt = now - td(days=dur_in_days)
+    fetch_since = int(fetch_since_dt.timestamp() * 1000)
 
     all_ohlcv = []
-    count = 0
+    reached_checkpoint = False
     while True:
-        # print(dt.fromtimestamp(fetc_since / 1e3))
-        ohlcv = retry_fetch_ohlcv(exchange, max_retries, symbol, timeframe, fetc_since, limit)
+        ohlcv = retry_fetch_ohlcv(exchange, max_retries, symbol, timeframe, fetch_since, opti_limit)
+        if not ohlcv:
+            logger.warning("%s returned no market data for since=%s", symbol, fetch_since)
+            break
 
-        if len(ohlcv) > 0:
-            dur_in_millisec = dur_in_days * 24 * 60 * 60 * 1000
-            fetc_since = int(fetc_since - dur_in_millisec)
+        dur_in_ms = int(dur_in_days * 24 * 60 * 60 * 1000)
+        fetch_since = int(fetch_since - dur_in_ms)
+        all_ohlcv = ohlcv + all_ohlcv
 
-            all_ohlcv = ohlcv + all_ohlcv
-            print(len(all_ohlcv), symbol, 'candles in total from', exchange.iso8601(all_ohlcv[0][0]), 'to',
-                  exchange.iso8601(all_ohlcv[-1][0]))
-            # if we have reached the checkpoint
-            if count == 1:
-                break
-            if since >= fetc_since:
-                fetc_since = since
-                count += 1
-        else:
-            print(symbol + ' has no market data ')
-            return all_ohlcv
+        logger.info(
+            "Fetched %d %s candles (%s -> %s)",
+            len(all_ohlcv),
+            symbol,
+            exchange.iso8601(all_ohlcv[0][0]),
+            exchange.iso8601(all_ohlcv[-1][0]),
+        )
+
+        if reached_checkpoint:
+            break
+        if since >= fetch_since:
+            fetch_since = since
+            reached_checkpoint = True
+
     return all_ohlcv
 
 
-# def scrape_ohlcv(exchange, max_retries, symbol, timeframe, since, limit):
-#     earliest_timestamp = exchange.milliseconds()
-#     timeframe_duration_in_seconds = exchange.parse_timeframe(timeframe)
-#     timeframe_duration_in_ms = timeframe_duration_in_seconds * 1000
-#     timedelta = limit * timeframe_duration_in_ms
-#     all_ohlcv = []
-#     while True:
-#         fetch_since = earliest_timestamp - timedelta
-#         # dt.datetime.fromtimestamp(fetch_since / 1e3) to see fetch_since in date format
-#         ohlcv = retry_fetch_ohlcv(exchange, max_retries, symbol, timeframe, fetch_since, limit)
-#         if len(ohlcv) > 0:
-#             # if we have reached the beginning of history
-#             if ohlcv[0][0] >= earliest_timestamp:
-#                 break
-#             earliest_timestamp = ohlcv[0][0]
-#             all_ohlcv = ohlcv + all_ohlcv
-#             print(len(all_ohlcv), symbol, 'candles in total from', exchange.iso8601(all_ohlcv[0][0]), 'to',
-#                   exchange.iso8601(all_ohlcv[-1][0]))
-#             # if we have reached the checkpoint
-#             if fetch_since < since:
-#                 break
-#         else:
-#             print(symbol + ' has no market data ')
-#             return all_ohlcv
-#     return all_ohlcv
+def write_to_csv(filename, exchange, data, symbol, append=False):
+    """Write or append OHLCV rows to raw CSV under RAW_DATA_DIR/<exchange>/<filename>."""
+    full_path = util.resolve_raw_csv_path(exchange, filename)
+    full_path.parent.mkdir(parents=True, exist_ok=True)
+    mode = "a" if append and full_path.exists() else "w"
 
-
-def write_to_csv(filename, exchange, data, symbol, append):
-    p = Path("./data/raw/", str(exchange))
-    p.mkdir(parents=True, exist_ok=True)
-    full_path = p / str(filename)
-
-    with Path(full_path).open('w+', newline='') as output_file:
-        csv_writer = csv.writer(output_file, delimiter=',', quotechar='"', quoting=csv.QUOTE_MINIMAL)
+    with Path(full_path).open(mode, newline="") as output_file:
+        csv_writer = csv.writer(output_file, delimiter=",", quotechar='"', quoting=csv.QUOTE_MINIMAL)
         csv_writer.writerows(data)
 
     return full_path
 
 
-def scrape_candles_to_csv(filename, exchange, max_retries, symbol, timeframe, since, limit, append):
-    # convert since from string to milliseconds integer if needed
+def scrape_candles_to_csv(filename, exchange, max_retries, symbol, timeframe, since, limit, append=False, ingest_questdb=True):
     if isinstance(since, str):
         since = exchange.parse8601(since)
 
-    # fetch all candles
     ohlcv = scrape_ohlcv(exchange, max_retries, symbol, timeframe, since, limit)
-    if len(ohlcv) > 0:
-        # save them to csv file
+    if ohlcv:
         full_path = write_to_csv(filename, exchange, ohlcv, symbol, append)
-
-        import_csv_to_quest_db(full_path, append)
-
-        print('Saved', len(ohlcv), 'candles from', exchange.iso8601(ohlcv[0][0]), 'to', exchange.iso8601(ohlcv[-1][0]),
-              'to', filename)
+        if ingest_questdb:
+            import_csv_to_quest_db(full_path, drop_existing=not append)
+        logger.info(
+            "Saved %d candles (%s -> %s) to %s",
+            len(ohlcv),
+            exchange.iso8601(ohlcv[0][0]),
+            exchange.iso8601(ohlcv[-1][0]),
+            full_path,
+        )
         return ohlcv
-    else:
-        print("No data found for " + symbol + " at ")
-        print(exchange)
+
+    logger.warning("No data found for %s on %s", symbol, exchange)
+    return []
 
 
-def import_csv_to_quest_db(file_path, append):
-    print('*******************************************')
-
-    if append:
+def import_csv_to_quest_db(file_path, drop_existing=False):
+    """Upload a raw CSV file to QuestDB via HTTP /imp."""
+    if drop_existing:
         table_name = os.path.basename(os.path.normpath(file_path))
-        query = "DROP TABLE " + "'" + table_name + "'"
-        host = 'http://localhost:9000'
-        delete_resp = util.run_query(host, query)
+        query = f"DROP TABLE IF EXISTS '{table_name}'"
+        delete_resp = util.run_query(const.host, query)
+        logger.info("QuestDB drop table response: %s", delete_resp)
 
-        print('**********Delete Response******************')
-        print(delete_resp)
-        print('*******************************************')
-
-    files = {
-        'data': open(file_path, 'rb'),
-    }
-
-    response = requests.post('http://localhost:9000/imp', files=files)
+    with open(file_path, "rb") as fh:
+        response = requests.post(f"{const.host.rstrip('/')}/imp", files={"data": fh}, timeout=30)
+        response.raise_for_status()
+        logger.info("QuestDB import status=%d for %s", response.status_code, file_path)
+        return response
 
 
-def get_candles(file_name, exchange, max_retries, symbol, candle_size, since, limit, append):
-    return scrape_candles_to_csv(file_name,
-                                 exchange,
-                                 max_retries,
-                                 symbol,
-                                 candle_size,
-                                 since,
-                                 limit,
-                                 append)
-
-# def scrape_ohlcv(exchange, max_retries, symbol, timeframe, since, limit):
-#     earliest_timestamp = exchange.milliseconds()
-#     timeframe_duration_in_seconds = exchange.parse_timeframe(timeframe)
-#     timeframe_duration_in_ms = timeframe_duration_in_seconds * 1000
-#
-#     all_ohlcv = []
-#     while True:
-#         if limit > 1000:
-#             new_limit = 1000
-#             timedelta = new_limit * timeframe_duration_in_ms
-#             limit = limit - new_limit
-#             fetch_since = earliest_timestamp - timedelta
-#             print("========featch since if================")
-#             print(dt.datetime.fromtimestamp(fetch_since / 1e3))
-#         else:
-#             timedelta = limit * timeframe_duration_in_ms
-#             fetch_since = earliest_timestamp - timedelta
-#             print("========featch since else================")
-#             print(dt.datetime.fromtimestamp(fetch_since / 1e3))
-#
-#         # dt.datetime.fromtimestamp(fetch_since / 1e3) to see fetch_since in date format
-#         ohlcv = retry_fetch_ohlcv(exchange, max_retries, symbol, timeframe, fetch_since, limit)
-#         if len(ohlcv) > 0:
-#             # if we have reached the beginning of history
-#             print('*******************************************')
-#             if ohlcv[0][0] >= earliest_timestamp:
-#                 print(dt.datetime.fromtimestamp(ohlcv[0][0] / 1e3))
-#                 print(dt.datetime.fromtimestamp(earliest_timestamp / 1e3))
-#                 break
-#             earliest_timestamp = ohlcv[0][0]
-#             #earliest_timestamp = fetch_since
-#             all_ohlcv = ohlcv + all_ohlcv
-#             print(len(all_ohlcv), symbol, 'candles in total from', exchange.iso8601(all_ohlcv[0][0]), 'to',
-#                   exchange.iso8601(all_ohlcv[-1][0]))
-#
-#             print("=========bef ex condition=====fetch_since and since==========")
-#             print(dt.datetime.fromtimestamp(fetch_since / 1e3))
-#             print(dt.datetime.fromtimestamp(since / 1e3))
-#             # if we have reached the checkpoint
-#             if fetch_since < since:
-#                 print("=========exit condition=====fetch_since >= since==========")
-#                 print(dt.datetime.fromtimestamp(fetch_since / 1e3))
-#                 print(dt.datetime.fromtimestamp(since / 1e3))
-#                 break
-#         else:
-#             print(symbol + ' has no market data ')
-#             return all_ohlcv
-#     return all_ohlcv
+def get_candles(file_name, exchange, max_retries, symbol, candle_size, since, limit, append=False):
+    return scrape_candles_to_csv(
+        file_name,
+        exchange,
+        max_retries,
+        symbol,
+        candle_size,
+        since,
+        limit,
+        append,
+    )

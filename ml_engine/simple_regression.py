@@ -1,431 +1,186 @@
+import logging
+
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import Ridge
+from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import MinMaxScaler
-import plotly.express as px
-import matplotlib.pyplot as plt
+
 import extract_and_load.load_data as ld
 import utility.constants as const
 import utility.util as util
-from datetime import datetime as dt, timezone as tz, timedelta as td
-import pandas as pd
-from sklearn.linear_model import Ridge
 import utility.visualization_util as vis
-from sklearn.model_selection import KFold, cross_val_score, cross_val_predict
-from sklearn import metrics
+from ml_engine.base import BaseForecaster
+
+logger = logging.getLogger(__name__)
 
 
 def normalize(df):
     x = df.copy()
-    for i in x.columns[0:]:
-        x[i] = x[i] / x[i][0]
+    for col in x.columns:
+        first_val = x[col].iloc[0]
+        if first_val != 0:
+            x[col] = x[col] / first_val
     return x
 
 
-# Function to plot interactive plots using Plotly Express
-def interactive_plot(df, title):
-    fig = px.line(title=title)
-    for i in df.columns[1:]:
-        fig.add_scatter(x=df.index, y=df[i], name=i)
-    fig.show()
+def trading_window(df, n=1):
+    """Create 1-feature lag target `Target = CLOSE.shift(-n)`."""
+    data = df[["CLOSE"]].copy()
+    data["Target"] = data["CLOSE"].shift(-n)
+    return data.dropna()
 
 
-# Scale the data
-def scale_df(data_fr):
-    df = data_fr.copy()
-    sc = MinMaxScaler(feature_range=(0, 1))
-    df = sc.fit_transform(df)
-    df = pd.DataFrame(df)
-    return df
+def trading_window_mul_col(df, n_lags=4):
+    """Create lag features [CLOSE(t-n_lags+1)..CLOSE(t)] predicting CLOSE(t+1)."""
+    data = pd.DataFrame(index=df.index)
+    for lag in range(n_lags - 1, -1, -1):
+        col_name = "CLOSE" if lag == 0 else f"lag_{lag}"
+        data[col_name] = df["CLOSE"].shift(lag)
+    data["Target"] = df["CLOSE"].shift(-1)
+    return data.dropna()
 
 
-def create_feature_target(data_fr):
-    # Creating Feature and Target
-    feature_target_dict = {}
-    df = data_fr.copy()
-    feature = df.iloc[:, :1]
-    target = df.iloc[:, 1:]
-    feature_target_dict['feature'] = feature
-    feature_target_dict['target'] = target
-    return feature_target_dict
+def split_and_scale_chronological(data_df, train_ratio=0.70, scale=True):
+    """Chronologically split features/target BEFORE fitting MinMaxScaler to prevent data leakage."""
+    feature_cols = [c for c in data_df.columns if c != "Target"]
+    X = data_df[feature_cols].to_numpy(dtype=float)
+    y = data_df[["Target"]].to_numpy(dtype=float)
+
+    split = max(1, int(train_ratio * len(X)))
+    X_train, X_test = X[:split], X[split:]
+    y_train, y_test = y[:split], y[split:]
+
+    x_scaler = None
+    y_scaler = None
+    if scale:
+        x_scaler = MinMaxScaler(feature_range=(0, 1))
+        y_scaler = MinMaxScaler(feature_range=(0, 1))
+        X_train = x_scaler.fit_transform(X_train)
+        y_train = y_scaler.fit_transform(y_train)
+        if len(X_test) > 0:
+            X_test = x_scaler.transform(X_test)
+            y_test = y_scaler.transform(y_test)
+
+    return {
+        "feature_train": X_train,
+        "target_train": y_train,
+        "feature_test": X_test,
+        "target_test": y_test,
+        "x_scaler": x_scaler,
+        "y_scaler": y_scaler,
+        "split_index": split,
+    }
 
 
-def create_feature_target_mult(data_fr):
-    # Creating Feature and Target
-    feature_target_dict = {}
-    df = data_fr.copy()
-    feature = df.iloc[:, :4]
-    target = df.iloc[:, 4:]
-    feature_target_dict['feature'] = feature
-    feature_target_dict['target'] = target
-    return feature_target_dict
-
-
-def split_data(feat_targ_dict):
-    # Spliting the data this way, since order is important in time-series
-    # Note that we did not use train test split with it's default settings since it shuffles the data
-
-    feat_targ_train_test_dict = {}
-    x = feat_targ_dict['feature']
-    y = feat_targ_dict['target']
-    split = int(0.70 * len(x))
-    feature_train = x[:split]
-    target_train = y[:split]
-    feature_test = x[split:]
-    target_test = y[split:]
-    feat_targ_train_test_dict['feature_train'] = feature_train
-    feat_targ_train_test_dict['target_train'] = target_train
-    feat_targ_train_test_dict['feature_test'] = feature_test
-    feat_targ_train_test_dict['target_test'] = target_test
-    return feat_targ_train_test_dict
-
-
-# Define a data plotting function
-def show_plot(data, title):
-    plt.figure(figsize=(13, 5))
-    plt.plot(data, linewidth=3)
-    plt.title(title)
-    plt.grid()
-
-
-# Function to return the input/output (target) data for AI/ML Model
-# Note that our goal is to predict the future stock price
-# Target stock price today will be tomorrow's price
-def trading_window(df, n):
-    # 1 day window
-    # n = 1
-    data = df.copy()
-    # Create a column containing the prices for the next 1 days
-    data['Target'] = data[['CLOSE']].shift(-n)
-
-    # return the new dataset
-    return data
-
-
-def trading_window_mul_col(df, n):
-    data = df.copy()
-    # Create a column containing the prices for the next 1 days
-    data['Target'] = data[['CLOSE']].shift(-n)
-
-    data['c3'] = data[['CLOSE']].shift(-n + 1)
-    data['c2'] = data[['CLOSE']].shift(-n + 2)
-    data['c1'] = data[['CLOSE']].shift(-n + 3)
-
-    # return the new dataset
-    return data
-
-
-def rolling_window_feature_tr(data_f):
-    feat_targ_df = pd.DataFrame()
-    df = data_f.copy()
-    i = 0
-    k = 3
-    change_t = 1
-    csv_length = len(df)
-    # for f in range(20):
-    json_rec = df
-    index = df.index
-
-    while i <= k:
-        time_mult = k - (k - i)
-        altri_index = index
-        time_deducter = change_t * time_mult
-        time_index = index - time_deducter
-        print(feat_targ_df[time_index])
-        var = ++i
-    if i == k:
-        i = 0
-
-    # break
-
-
-def train_data(regression_model, feature_train, target_train):
-    # Note that Ridge regression performs linear least squares with L2 regularization.
-    # Create and train the Ridge Linear Regression  Model
-    regression_model.fit(feature_train, target_train)
-    return regression_model
+def create_model(feature_train, target_train, alpha=1.0):
+    model = Ridge(alpha=alpha)
+    model.fit(feature_train, target_train)
+    return model
 
 
 def test_model(regression_model, feature_test, target_test):
-    # Test the model and calculate its accuracy
-    lr_accuracy = regression_model.score(feature_test, target_test)
-    print("Linear Regression Score: ", lr_accuracy)
-    return lr_accuracy
+    score = float(regression_model.score(feature_test, target_test))
+    logger.info("Ridge R^2 score: %.6f", score)
+    return score
 
 
-def predict(regression_model, whole_feature):
-    # Make Prediction
-    predicted_prices = regression_model.predict(whole_feature)
-    print(predicted_prices)
-    # Append the predicted values into a list
-    predicted = []
-    for i in predicted_prices:
-        predicted.append(i[0])
-
-    len(predicted)
-    return predicted
+def time_series_cv(X, y, n_splits=5, alpha=1.0):
+    """Evaluate Ridge regression with leak-free TimeSeriesSplit cross-validation."""
+    tscv = TimeSeriesSplit(n_splits=n_splits)
+    scores = []
+    for train_idx, test_idx in tscv.split(X):
+        model = create_model(X[train_idx], y[train_idx], alpha=alpha)
+        scores.append(float(model.score(X[test_idx], y[test_idx])))
+    return scores
 
 
-def predict_cont_values(regression_model, whole_feature):
-    # Make Prediction
-    predicted_prices = regression_model.predict(whole_feature)
-    print(predicted_prices)
-    # Append the predicted values into a list
-    predicted = []
-    for i in predicted_prices:
-        predicted.append(i[0])
+def far_prediction(regression_model, last_price, steps=48, start_timestamp=None, freq=None):
+    """Recursively forecast `steps` future 1-step prices from `last_price`."""
+    freq_str = freq or f"{util.timeframe_to_minutes(const.candle_size)}min"
+    start_ts = pd.Timestamp(start_timestamp) if start_timestamp is not None else pd.Timestamp.utcnow()
 
-    len(predicted)
-    return predicted
+    pred_values = [float(last_price)]
+    current = np.array([[float(last_price)]], dtype=float)
+    for _ in range(steps):
+        next_val = float(regression_model.predict(current).ravel()[0])
+        pred_values.append(next_val)
+        current = np.array([[next_val]], dtype=float)
 
-
-def append_close_val(data_f):
-    df = data_f.copy()
-    # Append the close values to the list
-    close = []
-    for i in range(len(df)):
-        print(i)
-        # close.append(i[0])
-
-    return close
+    future_df = pd.DataFrame({"CLOSE": pred_values})
+    future_df["date"] = pd.date_range(start=start_ts, periods=len(future_df), freq=freq_str)
+    return future_df
 
 
-def scale_and_split_ds(data_f):
-    """
-    create training window
-    scale the data set
-    create_feature_target
-    and split the ds to training and testing ds
-    """
-    df = data_f.copy()
-    # df = df.iloc[:, 3:]
-    training_wind_df = trading_window(df, 1)  # 1 for one day window
-    training_wind_df = training_wind_df[:-1]  # remove the last nan row
+class RidgeForecaster(BaseForecaster):
+    """Leak-free lagged Ridge regression forecaster."""
 
-    scaled_df = scale_df(training_wind_df)
+    name = "ridge"
 
-    feat_targ_dict = create_feature_target(scaled_df)
-    feat_targ_train_test = split_data(feat_targ_dict)
-    return feat_targ_train_test
+    def __init__(self, n_lags=4, alpha=1.0):
+        self.n_lags = n_lags
+        self.alpha = alpha
+        self.model = None
+        self.x_scaler = None
+        self.y_scaler = None
 
+    def _build_lag_matrix(self, series: pd.Series) -> pd.DataFrame:
+        df = pd.DataFrame({"CLOSE": series.astype(float)}, index=series.index)
+        return trading_window_mul_col(df, n_lags=self.n_lags)
 
-def create_model(feature_train, target_train):
-    regression_model = Ridge()
-    regression_model = train_data(regression_model, feature_train, target_train)
-    return regression_model
+    def fit(self, series: pd.Series):
+        lag_df = self._build_lag_matrix(series)
+        feature_cols = [c for c in lag_df.columns if c != "Target"]
+        X = lag_df[feature_cols].to_numpy(dtype=float)
+        y = lag_df[["Target"]].to_numpy(dtype=float)
 
+        self.x_scaler = MinMaxScaler(feature_range=(0, 1))
+        self.y_scaler = MinMaxScaler(feature_range=(0, 1))
+        X_scaled = self.x_scaler.fit_transform(X)
+        y_scaled = self.y_scaler.fit_transform(y)
 
-def create_model_alpha(feature_train, target_train, alpha_value):
-    regression_model = Ridge(alpha=alpha_value)
-    regression_model = train_data(regression_model, feature_train, target_train)
-    return regression_model
+        self.model = create_model(X_scaled, y_scaled, alpha=self.alpha)
+        return self
 
-
-def multi_feature_ds(data_fr):
-    df = data_fr.copy()
-    tran_window = trading_window_mul_col(df, 4)
-    tr_win_df = pd.DataFrame()
-    tr_win_df['CLOSE'] = tran_window['CLOSE']
-    tr_win_df['c1'] = tran_window['c1']
-    tr_win_df['c2'] = tran_window['c2']
-    tr_win_df['c3'] = tran_window['c3']
-    tr_win_df['Target'] = tran_window['Target']
-
-    tr_win_df = tr_win_df[:-4]
-
-    feat_targ_dict = create_feature_target_mult(tr_win_df)
-    feat_targ_train_test = split_data(feat_targ_dict)
-    return feat_targ_train_test
+    def predict_next(self, series: pd.Series) -> pd.Series:
+        if self.model is None:
+            raise RuntimeError("RidgeForecaster must be fit before calling predict_next()")
+        df = pd.DataFrame({"CLOSE": series.astype(float)}, index=series.index)
+        feats = pd.DataFrame(index=df.index)
+        for lag in range(self.n_lags - 1, -1, -1):
+            col_name = "CLOSE" if lag == 0 else f"lag_{lag}"
+            feats[col_name] = df["CLOSE"].shift(lag)
+        valid = feats.dropna()
+        X_scaled = self.x_scaler.transform(valid.to_numpy(dtype=float))
+        y_pred_scaled = self.model.predict(X_scaled).reshape(-1, 1)
+        y_pred = self.y_scaler.inverse_transform(y_pred_scaled).ravel()
+        return pd.Series(y_pred, index=valid.index, name="predicted_close")
 
 
-def run(data_f):
-    """
-    take a data set, predict and return 48 future values
-    """
-    df = data_f.copy()
-    df = df.iloc[:, [3]]
+def run(data_f, steps=48, alpha=1.0):
+    """Train a leak-free Ridge model on CLOSE prices and recursively forecast `steps` future bars."""
+    window_df = trading_window(data_f, n=1)
+    split_data = split_and_scale_chronological(window_df, train_ratio=0.70, scale=False)
+    model = create_model(split_data["feature_train"], split_data["target_train"], alpha=alpha)
+    test_model(model, split_data["feature_test"], split_data["target_test"])
 
-    df['Target'] = df[['CLOSE']].shift(-1)
-    df = df[:-1]
-    feat_targ_dict = create_feature_target(df)
-    feat_targ_train_test = split_data(feat_targ_dict)
-
-    feature_train = feat_targ_train_test['feature_train']
-    target_train = feat_targ_train_test['target_train']
-    feature_test = feat_targ_train_test['feature_test']
-    target_test = feat_targ_train_test['target_test']
-
-    regression_model = create_model(feature_train, target_train)
-
-    accuracy = test_model(regression_model, feature_test, target_test)
-
-    feature_test_predicted = predict(regression_model, feature_test)
-    print(feature_test_predicted[-1])
-
-    pred_value = []
-    cont_pred_feature = pd.DataFrame(pd.Series([feature_test_predicted[-1]]), columns=['CLOSE'])
-    pred_value.append(cont_pred_feature.iloc[0, 0])
-    for i in range(48):
-        next_val = predict_cont_values(regression_model, cont_pred_feature)
-        pred_value.append(next_val[0])
-        cont_pred_feature = pd.DataFrame(pd.Series(pred_value[-1]), columns=['CLOSE'])
-        i += 1
-
-    future_predicted_values = pd.DataFrame(pred_value, columns=['CLOSE'])
-    future_predicted_values['date'] = pd.date_range(start='2022-06-02T13:30:0000',
-                                                    periods=len(future_predicted_values),
-                                                    freq='30min')
-
-    return future_predicted_values
-
-
-def filter_df(data_fr):
-    df = data_fr.copy()
-    now_str = dt.utcnow().strftime('%Y-%m-%d %H:%M:%S')
-    df = ld.filter_df_by_interval(df, const.since, now_str)
-    df.reset_index(drop=True, inplace=True)
-    return df
-
-
-def cross_validation(X, Y):
-    kf = KFold(n_splits=2, random_state=None, shuffle=False)
-    kf.get_n_splits(X)
-
-    for train_index, test_index in kf.split(X):
-        print("TRAIN:", train_index, "TEST:", test_index)
-        X_train, X_test = X[train_index], X[test_index]
-        y_train, y_test = Y[train_index], Y[test_index]
+    last_pred = float(model.predict(split_data["feature_test"][-1:]).ravel()[0])
+    last_ts = data_f.index[-1] if isinstance(data_f.index, pd.DatetimeIndex) else None
+    return far_prediction(model, last_pred, steps=steps, start_timestamp=last_ts)
 
 
 def main():
     df = ld.load_data()
-    df = df.iloc[:, [3]]
-    df = df.iloc[:, 3:]
-
-    feat_targ_train_test = scale_and_split_ds(df)
-
-    training_wind_df = trading_window(df, 1)  # 1 for one day window
-    training_wind_df = training_wind_df[:-1]
-
-    feat_targ_dict = create_feature_target(training_wind_df)
-
-    X = feat_targ_dict['feature']
-    Y = feat_targ_dict['target']
-    X.reset_index(drop=True, inplace=True)
-    Y.reset_index(drop=True, inplace=True)
-    kf = KFold(n_splits=2, random_state=None, shuffle=False)
-
-    for train_index, test_index in kf.split(X):
-        print("TRAIN:", train_index, "TEST:", test_index)
-        X_train, X_test = X.iloc[train_index], X.iloc[test_index]
-        y_train, y_test = Y.iloc[train_index], Y.iloc[test_index]
-        regression_model = create_model(X_train, y_train)
-        accuracy = test_model(regression_model, X_test, y_test)
-        scores = cross_val_score(regression_model, training_wind_df, Y, cv=6)
-        predictions = cross_val_predict(regression_model, training_wind_df, Y, cv=6)
-
-        # plt.scatter(Y, predictions)
-        feature_test_predicted = predict(regression_model, X_test)
-    # ===================================================================
-    # ===================================================================
-    # ===================================================================
-
-    feature_train = feat_targ_train_test['feature_train']
-    target_train = feat_targ_train_test['target_train']
-
-    feature_test = feat_targ_train_test['feature_test']
-    target_test = feat_targ_train_test['target_test']
-
-    show_plot(feat_targ_train_test['target_train'], 'Training data')
-    show_plot(feat_targ_train_test['target_test'], 'Testing Data')
-    # ===================================================================
-    # ===================================================================
-    # ===================================================================
-
-    regression_model = create_model(feature_train, target_train)
-
-    accuracy = test_model(regression_model, feature_test, target_test)
-    print(accuracy)
-
-    feature_test_predicted = predict(regression_model, feature_test)
-    # predict the whole dataset
-    # predicted_all_ds = predict(regression_model, feat_targ_dict['feature'])
-    target_test.reset_index(drop=True, inplace=True)
-    sers = [feature_test_predicted, target_test]
-    vis.plot_data_many(sers, 'predicted vs actual', 'time', 'price', ['predicted', 'actual'])
-
+    window_df = trading_window(df, n=1)
+    split_data = split_and_scale_chronological(window_df, train_ratio=0.70, scale=True)
+    model = create_model(split_data["feature_train"], split_data["target_train"])
+    score = test_model(model, split_data["feature_test"], split_data["target_test"])
+    preds = model.predict(split_data["feature_test"]).ravel()
+    actual = split_data["target_test"].ravel()
+    vis.plot_data_many([preds, actual], f"Ridge Predicted vs Actual (R2={score:.4f})", "step", "scaled price", ["predicted", "actual"])
     return df
 
 
-def far_prediction(regression_model, df, how_far_to_future):
-    feature_test_predicted = df.copy()
-    pred_value = []
-    cont_pred_feature = pd.DataFrame(pd.Series([feature_test_predicted[-1]]), columns=['CLOSE'])
-    pred_value.append(cont_pred_feature.iloc[0, 0])
-    for i in range(how_far_to_future):
-        next_val = predict_cont_values(regression_model, cont_pred_feature)
-        pred_value.append(next_val[0])
-        cont_pred_feature = pd.DataFrame(pd.Series(pred_value[-1]), columns=['CLOSE'])
-        i += 1
-
-    future_predicted_values = pd.DataFrame(pred_value, columns=['CLOSE'])
-    future_predicted_values['date'] = pd.date_range(start='2022-06-02T13:30:0000',
-                                                    periods=len(future_predicted_values),
-                                                    freq='30min')
-    return future_predicted_values
-
-
-def prep_for_traning_with_scale(data_f, how_far_to_future):
-    df = data_f.copy()
-    training_wind_df = trading_window(df, how_far_to_future)  # 1 for one day window
-    training_wind_df = training_wind_df[:-how_far_to_future]  # remove the last nan row
-
-    scaled_df = scale_df(training_wind_df)
-
-    feat_targ_dict = create_feature_target(scaled_df)
-    feat_targ_train_test = split_data(feat_targ_dict)
-    return feat_targ_train_test
-
-
-def prep_for_traning_with_out_scale(data_f, how_far_to_future):
-    df = data_f.copy()
-    training_wind_df = trading_window(df, how_far_to_future)  # 1 for one day window
-    training_wind_df = training_wind_df[:-how_far_to_future]  # remove the last nan row
-
-    feat_targ_dict = create_feature_target(training_wind_df)
-    feat_targ_train_test = split_data(feat_targ_dict)
-    return feat_targ_train_test
-
-
-def test_reg_alpha(data_fr):
-    # df = data_fr.copy()
-    df = ld.load_data()
-    df = df.iloc[:, [3]]
-
-    feat_targ_train_test = scale_and_split_ds(df)
-
-    feat_targ_train_test = multi_feature_ds(df)  # prepare 2 hour prediction training set
-
-    feat_targ_train_test = prep_for_traning_with_out_scale(df, 1)
-
-    feature_train = feat_targ_train_test['feature_train']
-    target_train = feat_targ_train_test['target_train']
-
-    feature_test = feat_targ_train_test['feature_test']
-    target_test = feat_targ_train_test['target_test']
-
-    regression_model = create_model_alpha(feature_train, target_train, 2)
-
-    accuracy = test_model(regression_model, feature_test, target_test)
-    print(accuracy)
-
-    feature_test_predicted = predict(regression_model, feature_test)
-
-    future_pred_values = far_prediction(regression_model, feature_test_predicted, 48)
-
-    fut_pred_list = pd.Series(future_pred_values['CLOSE'])
-    fut_pred_list = fut_pred_list.tolist()
-    target_test.reset_index(drop=True, inplace=True)
-    sers = [fut_pred_list]
-    vis.plot_data_many(sers, 'predicted vs actual', 'time', 'price', ['predicted', 'actual'])
-
-
-if __name__ == '__main__':
-    print(main())
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    main()

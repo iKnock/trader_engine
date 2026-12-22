@@ -1,104 +1,113 @@
+import logging
+from datetime import datetime as dt, timezone as tz
+
 import numpy as np
-import transformer.indicators as indicator
-import copy
-import transformer.renko as rnk
+
 import extract_and_load.load_data as ld
-from datetime import datetime as dt, timezone as tz, timedelta as td
+import transformer.indicators as indicator
+import transformer.renko as rnk
 import utility.constants as const
+from strategy.base import BaseStrategy, fee_rate
+
+logger = logging.getLogger(__name__)
 
 
 def merge_dfs(df_intra_day):
-    """Merging renko df with original ohlc df"""
-    df = copy.deepcopy(df_intra_day)
-    print("merging for ")
+    """Merge Renko brick counts onto the intraday OHLCV DataFrame and compute MACD + slopes."""
+    df = df_intra_day.copy()
     renko = rnk.renko_dfr(df)
     renko.columns = ["Date", "open", "high", "low", "close", "uptrend", "bar_num"]
     df["Date"] = df.index
-    ohlc_renko = df.merge(renko.loc[:, ["Date", "bar_num"]], how="outer", on="Date")
-    ohlc_renko["bar_num"].fillna(method='ffill', inplace=True)
-    ohlc_renko["macd"] = indicator.macd(ohlc_renko, 12, 26, 9)['macd']
-    ohlc_renko["macd_sig"] = indicator.macd(ohlc_renko, 12, 26, 9)['signal']
+    ohlc_renko = df.merge(renko.loc[:, ["Date", "bar_num"]], how="left", on="Date")
+    ohlc_renko["bar_num"] = ohlc_renko["bar_num"].ffill().fillna(0)
+    macd_df = indicator.macd(ohlc_renko, 12, 26, 9)
+    ohlc_renko["macd"] = macd_df["macd"]
+    ohlc_renko["macd_sig"] = macd_df["signal"]
     ohlc_renko["macd_slope"] = rnk.slope(ohlc_renko["macd"], 5)
     ohlc_renko["macd_sig_slope"] = rnk.slope(ohlc_renko["macd_sig"], 5)
     return ohlc_renko
 
 
-def identify_signal_return_renko_macd(data_fr, ohlc_renko):
-    ohlc_intraday = copy.deepcopy(data_fr)
+def identify_signal_return_renko_macd(data_fr, ohlc_renko, fee_bps=0.0):
+    df = ohlc_renko.copy()
+    n = len(df)
+    if n == 0:
+        df["signal"] = np.array([], dtype=object)
+        df["ret"] = np.array([], dtype=float)
+        return df
 
+    bar_num = df["bar_num"].to_numpy(dtype=float)
+    macd_vals = df["macd"].to_numpy(dtype=float)
+    macd_sig = df["macd_sig"].to_numpy(dtype=float)
+    macd_slope = df["macd_slope"].to_numpy(dtype=float)
+    macd_sig_slope = df["macd_sig_slope"].to_numpy(dtype=float)
+    closes = df["CLOSE"].to_numpy(dtype=float)
+
+    cost = fee_rate(fee_bps)
     tickers_signal = ""
     tickers_ret = []
     df_signal = []
 
-    for i in range(len(ohlc_intraday)):
+    for i in range(n):
         if tickers_signal == "":
-            tickers_ret.append(0)
+            bar_ret = 0.0
             if i > 0:
-                if ohlc_renko["bar_num"][i] >= 2 and ohlc_renko["macd"][i] > \
-                        ohlc_renko["macd_sig"][i] and ohlc_renko["macd_slope"][i] > \
-                        ohlc_renko["macd_sig_slope"][i]:
+                if bar_num[i] >= 2 and macd_vals[i] > macd_sig[i] and macd_slope[i] > macd_sig_slope[i]:
                     tickers_signal = "Buy"
-                elif ohlc_renko["bar_num"][i] <= -2 and ohlc_renko["macd"][i] < \
-                        ohlc_renko["macd_sig"][i] and ohlc_renko["macd_slope"][i] < \
-                        ohlc_renko["macd_sig_slope"][i]:
+                    bar_ret = -cost
+                elif bar_num[i] <= -2 and macd_vals[i] < macd_sig[i] and macd_slope[i] < macd_sig_slope[i]:
                     tickers_signal = "Sell"
-
-            if tickers_signal == 'Sell' or tickers_signal == 'Buy':
-                df_signal.append(tickers_signal)
-            else:
-                df_signal.append("N/A")
+                    bar_ret = -cost
+            tickers_ret.append(bar_ret)
+            df_signal.append(tickers_signal if tickers_signal in ("Buy", "Sell") else "N/A")
 
         elif tickers_signal == "Buy":
-            tickers_ret.append(
-                (ohlc_renko["CLOSE"][i] / ohlc_renko["CLOSE"][i - 1]) - 1)
+            bar_ret = (closes[i] / closes[i - 1]) - 1.0 if i > 0 else 0.0
             if i > 0:
-                if ohlc_renko["bar_num"][i] <= -2 and ohlc_renko["macd"][i] < \
-                        ohlc_renko["macd_sig"][i] and ohlc_renko["macd_slope"][i] < \
-                        ohlc_renko["macd_sig_slope"][i]:
-                    tickers_signal = "Sell"  # Close_sell
-                elif ohlc_renko["macd"][i] < ohlc_renko["macd_sig"][i] and \
-                        ohlc_renko["macd_slope"][i] < ohlc_renko["macd_sig_slope"][i]:
+                if bar_num[i] <= -2 and macd_vals[i] < macd_sig[i] and macd_slope[i] < macd_sig_slope[i]:
+                    tickers_signal = "Sell"
+                    bar_ret -= 2.0 * cost
+                elif macd_vals[i] < macd_sig[i] and macd_slope[i] < macd_sig_slope[i]:
                     tickers_signal = ""
-
-            if tickers_signal == 'Sell' or tickers_signal == 'Buy':
-                df_signal.append(tickers_signal)
-            else:
-                df_signal.append("Exit")
+                    bar_ret -= cost
+            tickers_ret.append(bar_ret)
+            df_signal.append(tickers_signal if tickers_signal in ("Buy", "Sell") else "Exit")
 
         elif tickers_signal == "Sell":
-            tickers_ret.append(
-                (ohlc_renko["CLOSE"][i - 1] / ohlc_renko["CLOSE"][i]) - 1)
+            bar_ret = (closes[i - 1] / closes[i]) - 1.0 if i > 0 else 0.0
             if i > 0:
-                if ohlc_renko["bar_num"][i] >= 2 and ohlc_renko["macd"][i] > \
-                        ohlc_renko["macd_sig"][i] and ohlc_renko["macd_slope"][i] > \
-                        ohlc_renko["macd_sig_slope"][i]:
+                if bar_num[i] >= 2 and macd_vals[i] > macd_sig[i] and macd_slope[i] > macd_sig_slope[i]:
                     tickers_signal = "Buy"
-                elif ohlc_renko["macd"][i] > ohlc_renko["macd_sig"][i] and \
-                        ohlc_renko["macd_slope"][i] > ohlc_renko["macd_sig_slope"][i]:
+                    bar_ret -= 2.0 * cost
+                elif macd_vals[i] > macd_sig[i] and macd_slope[i] > macd_sig_slope[i]:
                     tickers_signal = ""
+                    bar_ret -= cost
+            tickers_ret.append(bar_ret)
+            df_signal.append(tickers_signal if tickers_signal in ("Buy", "Sell") else "Exit")
 
-            if tickers_signal == 'Sell' or tickers_signal == 'Buy':
-                df_signal.append(tickers_signal)
-            else:
-                df_signal.append("Exit")
-
-    ohlc_renko["signal"] = np.array(df_signal)
-    ohlc_renko["ret"] = np.array(tickers_ret)
-    return ohlc_renko
+    df["signal"] = np.array(df_signal, dtype=object)
+    df["ret"] = np.array(tickers_ret, dtype=float)
+    return df
 
 
-def run(df):
+def run(df, fee_bps=0.0):
     candle_with_renko = merge_dfs(df)
-    return identify_signal_return_renko_macd(df, candle_with_renko)
+    return identify_signal_return_renko_macd(df, candle_with_renko, fee_bps=fee_bps)
+
+
+class RenkoMACDStrategy(BaseStrategy):
+    name = "renko_macd"
+
+    def run(self, df, fee_bps=0.0):
+        return run(df, fee_bps=fee_bps)
 
 
 def main():
     df = ld.load_data()
-    now_str = dt.utcnow().strftime('%Y-%m-%d %H:%M:%S')
+    now_str = dt.now(tz.utc).strftime("%Y-%m-%d %H:%M:%S")
     df = ld.filter_df_by_interval(df, const.since, now_str)
-    renko_macd = run(df)
-    return renko_macd
+    return run(df)
 
 
-if __name__ == '__main__':
-    renk_macd = main()
+if __name__ == "__main__":
+    print(main().tail())
