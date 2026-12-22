@@ -1,4 +1,3 @@
-import logging
 from datetime import datetime as dt, timezone as tz
 
 import numpy as np
@@ -6,9 +5,7 @@ import numpy as np
 import extract_and_load.load_data as ld
 import transformer.renko as rnk
 import utility.constants as const
-from strategy.base import BaseStrategy, fee_rate
-
-logger = logging.getLogger(__name__)
+from strategy.base import BaseStrategy
 
 
 def obv(data_fr):
@@ -35,74 +32,51 @@ def merge_dfs(df_intra_day):
     return ohlc_renko
 
 
-def identify_signal_return(df_intra, ohlc_renko, fee_bps=0.0):
-    """Identify Renko + OBV signals and calculate per-bar strategy returns."""
-    df = ohlc_renko.copy()
+def generate_signals(d_frame):
+    """Emit target_position (+1, 0, -1) from Renko brick count and OBV slope."""
+    df = merge_dfs(d_frame)
     n = len(df)
     if n == 0:
-        df["signal"] = np.array([], dtype=object)
-        df["ret"] = np.array([], dtype=float)
+        df["target_position"] = np.array([], dtype=int)
         return df
 
     bar_num = df["bar_num"].to_numpy(dtype=float)
     obv_slope = df["obv_slope"].to_numpy(dtype=float)
-    closes = df["CLOSE"].to_numpy(dtype=float)
 
-    cost = fee_rate(fee_bps)
-    tickers_signal = ""
-    tickers_ret = []
-    df_signal = []
-
-    for i in range(n):
-        if tickers_signal == "":
-            bar_ret = 0.0
-            if i > 0:
-                if bar_num[i] >= 2 and obv_slope[i] > 30:
-                    tickers_signal = "Buy"
-                    bar_ret = -cost
-                elif bar_num[i] <= -2 and obv_slope[i] < -30:
-                    tickers_signal = "Sell"
-                    bar_ret = -cost
-            tickers_ret.append(bar_ret)
-            df_signal.append(tickers_signal if tickers_signal in ("Buy", "Sell") else "N/A")
-
-        elif tickers_signal == "Buy":
-            bar_ret = (closes[i] / closes[i - 1]) - 1.0 if i > 0 else 0.0
-            if bar_num[i] <= -2 and obv_slope[i] < -30:
-                tickers_signal = "Sell"
-                bar_ret -= 2.0 * cost
-            elif bar_num[i] < 2:
-                tickers_signal = ""
-                bar_ret -= cost
-            tickers_ret.append(bar_ret)
-            df_signal.append(tickers_signal if tickers_signal in ("Buy", "Sell") else "Exit")
-
-        elif tickers_signal == "Sell":
-            bar_ret = (closes[i - 1] / closes[i]) - 1.0 if i > 0 else 0.0
+    targets = np.zeros(n, dtype=int)
+    pos = 0
+    for i in range(1, n):
+        if pos == 0:
             if bar_num[i] >= 2 and obv_slope[i] > 30:
-                tickers_signal = "Buy"
-                bar_ret -= 2.0 * cost
+                pos = 1
+            elif bar_num[i] <= -2 and obv_slope[i] < -30:
+                pos = -1
+        elif pos == 1:
+            if bar_num[i] <= -2 and obv_slope[i] < -30:
+                pos = -1
+            elif bar_num[i] < 2:
+                pos = 0
+        elif pos == -1:
+            if bar_num[i] >= 2 and obv_slope[i] > 30:
+                pos = 1
             elif bar_num[i] > -2:
-                tickers_signal = ""
-                bar_ret -= cost
-            tickers_ret.append(bar_ret)
-            df_signal.append(tickers_signal if tickers_signal in ("Buy", "Sell") else "Exit")
+                pos = 0
 
-    df["signal"] = np.array(df_signal, dtype=object)
-    df["ret"] = np.array(tickers_ret, dtype=float)
+        targets[i] = pos
+
+    df["target_position"] = targets
     return df
-
-
-def run(d_frame, fee_bps=0.0):
-    candle_with_renko = merge_dfs(d_frame.copy())
-    return identify_signal_return(d_frame, candle_with_renko, fee_bps=fee_bps)
 
 
 class RenkoOBVStrategy(BaseStrategy):
     name = "renko_obv"
 
-    def run(self, df, fee_bps=0.0):
-        return run(df, fee_bps=fee_bps)
+    def generate_signals(self, df):
+        return generate_signals(df)
+
+
+def run(d_frame, fee_bps=0.0, slippage_bps=0.0):
+    return RenkoOBVStrategy().run(d_frame, fee_bps=fee_bps, slippage_bps=slippage_bps)
 
 
 def main():

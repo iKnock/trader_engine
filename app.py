@@ -20,13 +20,22 @@ import utility.util as util
 
 logger = logging.getLogger(__name__)
 
-STRATEGY_REGISTRY = {
-    "breakout": breakout_strat.BreakoutStrategy(),
-    "renko_obv": renko_obv_strat.RenkoOBVStrategy(),
-    "renko_macd": renko_macd_strat.RenkoMACDStrategy(),
-    "sma_crossover": sma_strat.SMACrossoverStrategy(),
-    "ml_ridge": ml_forecast_strat.MLForecastStrategy(),
-}
+
+def build_strategy_registry(model_path=None, save_model_path=None, walk_forward=True):
+    return {
+        "breakout": breakout_strat.BreakoutStrategy(),
+        "renko_obv": renko_obv_strat.RenkoOBVStrategy(),
+        "renko_macd": renko_macd_strat.RenkoMACDStrategy(),
+        "sma_crossover": sma_strat.SMACrossoverStrategy(),
+        "ml_ridge": ml_forecast_strat.MLForecastStrategy(
+            walk_forward=walk_forward,
+            model_path=model_path,
+            save_model_path=save_model_path,
+        ),
+    }
+
+
+STRATEGY_REGISTRY = build_strategy_registry()
 
 
 def measure_performance(d_frame, rf=0.025, periods_per_year=None):
@@ -62,13 +71,17 @@ def execute_analysis_engine(
     csv_path=None,
     strategies=None,
     fee_bps=0.0,
+    slippage_bps=0.0,
     rf=0.025,
     timeframe=None,
     asset_class=None,
+    walk_forward=True,
+    model_path=None,
+    save_model_path=None,
     save_chart=None,
     show_chart=False,
 ):
-    """Run the full ingestion -> indicator -> strategy -> KPI comparison pipeline."""
+    """Run the full ingestion -> indicator -> strategy -> BacktestEngine -> KPI comparison pipeline."""
     df = ld.load_data(source=source, csv_path=csv_path)
 
     now_str = dt.now(tz.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -77,21 +90,25 @@ def execute_analysis_engine(
 
     df_with_indicators = trans_data.cal_indicators(df_filtered)
 
-    selected = list(STRATEGY_REGISTRY.keys()) if not strategies or "all" in strategies else strategies
+    registry = build_strategy_registry(
+        model_path=model_path,
+        save_model_path=save_model_path,
+        walk_forward=walk_forward,
+    )
+    selected = list(registry.keys()) if not strategies or "all" in strategies else strategies
     ppy = util.periods_per_year(timeframe=timeframe, asset_class=asset_class)
 
     results = {}
     kpi_rows = {}
     for name in selected:
-        if name not in STRATEGY_REGISTRY:
-            raise ValueError(f"Unknown strategy '{name}'. Available: {list(STRATEGY_REGISTRY.keys())}")
-        strat = STRATEGY_REGISTRY[name]
+        if name not in registry:
+            raise ValueError(f"Unknown strategy '{name}'. Available: {list(registry.keys())}")
+        strat = registry[name]
         logger.info("Running strategy: %s", name)
-        res_df = strat.run(df_with_indicators, fee_bps=fee_bps)
+        res_df = strat.run(df_with_indicators, fee_bps=fee_bps, slippage_bps=slippage_bps)
         results[name] = res_df
         kpi_rows[name] = measure_performance(res_df, rf=rf, periods_per_year=ppy)
 
-    # Also compute latest Renko+MACD actionable signal
     renko_merged = renko_macd_strat.merge_dfs(df_with_indicators)
     latest_sig = sgl.latest_signal(renko_merged, "")
     logger.info("Latest Renko+MACD signal: %s", latest_sig)
@@ -119,9 +136,13 @@ def parse_args(argv=None):
         help=f"Strategies to run (all or subset of {list(STRATEGY_REGISTRY.keys())})",
     )
     parser.add_argument("--fee-bps", type=float, default=0.0, help="Transaction fee in basis points per side")
+    parser.add_argument("--slippage-bps", type=float, default=0.0, help="Slippage in basis points per side")
     parser.add_argument("--rf", type=float, default=0.025, help="Annual risk-free rate for Sharpe/Sortino")
     parser.add_argument("--timeframe", default=const.candle_size, help="Candle timeframe (e.g. 15m, 1h)")
     parser.add_argument("--asset-class", choices=["crypto", "equity"], default=const.asset_class)
+    parser.add_argument("--no-walk-forward", action="store_true", help="Use single train/test split instead of walk-forward for ml_ridge")
+    parser.add_argument("--model-path", default=None, help="Load a saved forecaster artifact for ml_ridge")
+    parser.add_argument("--save-model", default=None, help="Save the fitted ml_ridge forecaster artifact to this path")
     parser.add_argument("--save-chart", default=None, help="Optional path to save cumulative return chart PNG")
     parser.add_argument("--show-chart", action="store_true", help="Display chart interactively")
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
@@ -139,9 +160,13 @@ if __name__ == "__main__":
         csv_path=args.csv_path,
         strategies=args.strategies,
         fee_bps=args.fee_bps,
+        slippage_bps=args.slippage_bps,
         rf=args.rf,
         timeframe=args.timeframe,
         asset_class=args.asset_class,
+        walk_forward=not args.no_walk_forward,
+        model_path=args.model_path,
+        save_model_path=args.save_model,
         save_chart=args.save_chart,
         show_chart=args.show_chart,
     )

@@ -149,6 +149,31 @@ def plot_data(show=True):
         plt.show()
 
 
+def save_lstm_bundle(model, scaler, directory):
+    """Persist Keras LSTM model (.keras) and fitted MinMaxScaler (.joblib) together."""
+    from pathlib import Path
+    import joblib
+
+    out_dir = Path(directory)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model_path = out_dir / "lstm_model.keras"
+    scaler_path = out_dir / "scaler.joblib"
+    model.save(model_path)
+    joblib.dump(scaler, scaler_path)
+    return {"model_path": model_path, "scaler_path": scaler_path}
+
+
+def load_lstm_bundle(directory):
+    """Load persisted Keras LSTM model and MinMaxScaler from directory."""
+    from pathlib import Path
+    import joblib
+
+    in_dir = Path(directory)
+    model = keras.models.load_model(in_dir / "lstm_model.keras")
+    scaler = joblib.load(in_dir / "scaler.joblib")
+    return {"model": model, "scaler": scaler}
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     plot_data()

@@ -1,4 +1,3 @@
-import logging
 from datetime import datetime as dt, timezone as tz
 
 import numpy as np
@@ -7,9 +6,7 @@ import extract_and_load.load_data as ld
 import transformer.indicators as indicator
 import transformer.renko as rnk
 import utility.constants as const
-from strategy.base import BaseStrategy, fee_rate
-
-logger = logging.getLogger(__name__)
+from strategy.base import BaseStrategy
 
 
 def merge_dfs(df_intra_day):
@@ -28,12 +25,12 @@ def merge_dfs(df_intra_day):
     return ohlc_renko
 
 
-def identify_signal_return_renko_macd(data_fr, ohlc_renko, fee_bps=0.0):
-    df = ohlc_renko.copy()
+def generate_signals(df_intra_day):
+    """Emit target_position (+1, 0, -1) from Renko brick count and MACD/slope confirmation."""
+    df = merge_dfs(df_intra_day)
     n = len(df)
     if n == 0:
-        df["signal"] = np.array([], dtype=object)
-        df["ret"] = np.array([], dtype=float)
+        df["target_position"] = np.array([], dtype=int)
         return df
 
     bar_num = df["bar_num"].to_numpy(dtype=float)
@@ -41,65 +38,44 @@ def identify_signal_return_renko_macd(data_fr, ohlc_renko, fee_bps=0.0):
     macd_sig = df["macd_sig"].to_numpy(dtype=float)
     macd_slope = df["macd_slope"].to_numpy(dtype=float)
     macd_sig_slope = df["macd_sig_slope"].to_numpy(dtype=float)
-    closes = df["CLOSE"].to_numpy(dtype=float)
 
-    cost = fee_rate(fee_bps)
-    tickers_signal = ""
-    tickers_ret = []
-    df_signal = []
+    targets = np.zeros(n, dtype=int)
+    pos = 0
+    for i in range(1, n):
+        bull_macd = macd_vals[i] > macd_sig[i] and macd_slope[i] > macd_sig_slope[i]
+        bear_macd = macd_vals[i] < macd_sig[i] and macd_slope[i] < macd_sig_slope[i]
 
-    for i in range(n):
-        if tickers_signal == "":
-            bar_ret = 0.0
-            if i > 0:
-                if bar_num[i] >= 2 and macd_vals[i] > macd_sig[i] and macd_slope[i] > macd_sig_slope[i]:
-                    tickers_signal = "Buy"
-                    bar_ret = -cost
-                elif bar_num[i] <= -2 and macd_vals[i] < macd_sig[i] and macd_slope[i] < macd_sig_slope[i]:
-                    tickers_signal = "Sell"
-                    bar_ret = -cost
-            tickers_ret.append(bar_ret)
-            df_signal.append(tickers_signal if tickers_signal in ("Buy", "Sell") else "N/A")
+        if pos == 0:
+            if bar_num[i] >= 2 and bull_macd:
+                pos = 1
+            elif bar_num[i] <= -2 and bear_macd:
+                pos = -1
+        elif pos == 1:
+            if bar_num[i] <= -2 and bear_macd:
+                pos = -1
+            elif bear_macd:
+                pos = 0
+        elif pos == -1:
+            if bar_num[i] >= 2 and bull_macd:
+                pos = 1
+            elif bull_macd:
+                pos = 0
 
-        elif tickers_signal == "Buy":
-            bar_ret = (closes[i] / closes[i - 1]) - 1.0 if i > 0 else 0.0
-            if i > 0:
-                if bar_num[i] <= -2 and macd_vals[i] < macd_sig[i] and macd_slope[i] < macd_sig_slope[i]:
-                    tickers_signal = "Sell"
-                    bar_ret -= 2.0 * cost
-                elif macd_vals[i] < macd_sig[i] and macd_slope[i] < macd_sig_slope[i]:
-                    tickers_signal = ""
-                    bar_ret -= cost
-            tickers_ret.append(bar_ret)
-            df_signal.append(tickers_signal if tickers_signal in ("Buy", "Sell") else "Exit")
+        targets[i] = pos
 
-        elif tickers_signal == "Sell":
-            bar_ret = (closes[i - 1] / closes[i]) - 1.0 if i > 0 else 0.0
-            if i > 0:
-                if bar_num[i] >= 2 and macd_vals[i] > macd_sig[i] and macd_slope[i] > macd_sig_slope[i]:
-                    tickers_signal = "Buy"
-                    bar_ret -= 2.0 * cost
-                elif macd_vals[i] > macd_sig[i] and macd_slope[i] > macd_sig_slope[i]:
-                    tickers_signal = ""
-                    bar_ret -= cost
-            tickers_ret.append(bar_ret)
-            df_signal.append(tickers_signal if tickers_signal in ("Buy", "Sell") else "Exit")
-
-    df["signal"] = np.array(df_signal, dtype=object)
-    df["ret"] = np.array(tickers_ret, dtype=float)
+    df["target_position"] = targets
     return df
-
-
-def run(df, fee_bps=0.0):
-    candle_with_renko = merge_dfs(df)
-    return identify_signal_return_renko_macd(df, candle_with_renko, fee_bps=fee_bps)
 
 
 class RenkoMACDStrategy(BaseStrategy):
     name = "renko_macd"
 
-    def run(self, df, fee_bps=0.0):
-        return run(df, fee_bps=fee_bps)
+    def generate_signals(self, df):
+        return generate_signals(df)
+
+
+def run(df, fee_bps=0.0, slippage_bps=0.0):
+    return RenkoMACDStrategy().run(df, fee_bps=fee_bps, slippage_bps=slippage_bps)
 
 
 def main():

@@ -1,91 +1,130 @@
+from pathlib import Path
+from typing import Optional, Union
+
 import numpy as np
 import pandas as pd
 
+from ml_engine.base import BaseForecaster
 from ml_engine.simple_regression import RidgeForecaster
-from strategy.base import BaseStrategy, fee_rate
+from ml_engine.walk_forward import walk_forward_predict
+from strategy.base import BaseStrategy
 
 
-def run(data_f, fee_bps=0.0, train_ratio=0.7, n_lags=4, alpha=1.0, threshold=0.0):
-    """Out-of-sample ML forecast strategy using leak-free RidgeForecaster.
+def generate_signals(
+    data_f: pd.DataFrame,
+    train_ratio: float = 0.7,
+    n_lags: int = 4,
+    alpha: float = 1.0,
+    threshold: float = 0.0,
+    walk_forward: bool = True,
+    step_size: int = 48,
+    expanding: bool = True,
+    model_path: Optional[Union[str, Path]] = None,
+    save_model_path: Optional[Union[str, Path]] = None,
+) -> pd.DataFrame:
+    """Emit out-of-sample `target_position` (+1, 0, -1) from a leak-free ML forecaster.
 
-    Fits the forecaster strictly on the initial `train_ratio` slice of `CLOSE` prices,
-    then generates long/short signals on the out-of-sample test slice whenever the
-    predicted next-bar return exceeds `threshold`.
+    Supports three modes:
+      1. `model_path` provided: loads a persisted BaseForecaster and predicts causally.
+      2. `walk_forward=True` (default): periodically retrains via `walk_forward_predict`.
+      3. `walk_forward=False`: fits once on the initial `train_ratio` slice and predicts on the rest.
     """
     df = data_f.copy()
     n = len(df)
-    if n < max(20, n_lags + 5):
+    min_bars = max(20, n_lags + 5)
+    if n < min_bars:
         df["predicted_close"] = np.nan
-        df["signal"] = "N/A"
-        df["ret"] = 0.0
+        df["target_position"] = np.zeros(n, dtype=int)
         return df
 
-    split = max(n_lags + 5, int(train_ratio * n))
-    train_series = df["CLOSE"].iloc[:split]
-    forecaster = RidgeForecaster(n_lags=n_lags, alpha=alpha).fit(train_series)
+    close_series = df["CLOSE"].astype(float)
+    fitted_model: Optional[BaseForecaster] = None
 
-    # Predict next-bar close for every bar (signals are only traded strictly out-of-sample)
-    pred_series = forecaster.predict_next(df["CLOSE"])
-    df["predicted_close"] = pred_series
+    if model_path is not None:
+        fitted_model = BaseForecaster.load(model_path)
+        preds = fitted_model.predict_next(close_series).reindex(df.index)
+        eval_start = n_lags
+    elif walk_forward:
+        initial_train = max(n_lags + 10, int(train_ratio * n))
+        initial_train = min(initial_train, n - 1)
+        wf_res = walk_forward_predict(
+            close_series,
+            forecaster_factory=lambda: RidgeForecaster(n_lags=n_lags, alpha=alpha),
+            initial_train_size=initial_train,
+            step_size=max(1, step_size),
+            expanding=expanding,
+        )
+        preds = wf_res.predictions
+        fitted_model = wf_res.last_model
+        eval_start = initial_train
+    else:
+        split = max(n_lags + 5, int(train_ratio * n))
+        fitted_model = RidgeForecaster(n_lags=n_lags, alpha=alpha).fit(close_series.iloc[:split])
+        preds = fitted_model.predict_next(close_series).reindex(df.index)
+        eval_start = split
 
-    closes = df["CLOSE"].to_numpy(dtype=float)
-    preds = df["predicted_close"].to_numpy(dtype=float)
-    cost = fee_rate(fee_bps)
+    if save_model_path is not None and fitted_model is not None:
+        fitted_model.save(save_model_path)
 
-    signals = ["N/A"] * n
-    returns = np.zeros(n, dtype=float)
-    position = ""
+    df["predicted_close"] = preds
 
-    for i in range(split, n):
-        # Realize return from holding previous bar's position into bar i
-        if position == "Buy":
-            bar_ret = (closes[i] / closes[i - 1]) - 1.0
-        elif position == "Sell":
-            bar_ret = (closes[i - 1] / closes[i]) - 1.0
-        else:
-            bar_ret = 0.0
+    closes = close_series.to_numpy(dtype=float)
+    pred_arr = preds.to_numpy(dtype=float)
+    targets = np.zeros(n, dtype=int)
 
-        # Decide next bar's position from prediction made at bar i (using only data <= i)
-        new_position = position
-        if not np.isnan(preds[i]) and closes[i] > 0:
-            expected_ret = (preds[i] / closes[i]) - 1.0
+    for i in range(eval_start, n):
+        if not np.isnan(pred_arr[i]) and closes[i] > 0:
+            expected_ret = (pred_arr[i] / closes[i]) - 1.0
             if expected_ret > threshold:
-                new_position = "Buy"
+                targets[i] = 1
             elif expected_ret < -threshold:
-                new_position = "Sell"
+                targets[i] = -1
             else:
-                new_position = ""
+                targets[i] = 0
 
-        if new_position != position:
-            if position == "" or new_position == "":
-                bar_ret -= cost
-            else:
-                bar_ret -= 2.0 * cost
-            position = new_position
-
-        signals[i] = position if position else "N/A"
-        returns[i] = bar_ret
-
-    df["signal"] = np.array(signals, dtype=object)
-    df["ret"] = returns
+    df["target_position"] = targets
     return df
 
 
 class MLForecastStrategy(BaseStrategy):
     name = "ml_ridge"
 
-    def __init__(self, train_ratio=0.7, n_lags=4, alpha=1.0, threshold=0.0):
+    def __init__(
+        self,
+        train_ratio: float = 0.7,
+        n_lags: int = 4,
+        alpha: float = 1.0,
+        threshold: float = 0.0,
+        walk_forward: bool = True,
+        step_size: int = 48,
+        expanding: bool = True,
+        model_path: Optional[Union[str, Path]] = None,
+        save_model_path: Optional[Union[str, Path]] = None,
+    ):
         self.train_ratio = train_ratio
         self.n_lags = n_lags
         self.alpha = alpha
         self.threshold = threshold
+        self.walk_forward = walk_forward
+        self.step_size = step_size
+        self.expanding = expanding
+        self.model_path = model_path
+        self.save_model_path = save_model_path
 
-    def run(self, df, fee_bps=0.0):
-        return run(
+    def generate_signals(self, df: pd.DataFrame) -> pd.DataFrame:
+        return generate_signals(
             df,
-            fee_bps=fee_bps,
             train_ratio=self.train_ratio,
             n_lags=self.n_lags,
             alpha=self.alpha,
             threshold=self.threshold,
+            walk_forward=self.walk_forward,
+            step_size=self.step_size,
+            expanding=self.expanding,
+            model_path=self.model_path,
+            save_model_path=self.save_model_path,
         )
+
+
+def run(data_f: pd.DataFrame, fee_bps: float = 0.0, slippage_bps: float = 0.0, **kwargs) -> pd.DataFrame:
+    return MLForecastStrategy(**kwargs).run(data_f, fee_bps=fee_bps, slippage_bps=slippage_bps)

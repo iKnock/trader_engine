@@ -19,11 +19,14 @@ def test_all_strategies_return_valid_columns(sample_ohlcv):
         renko_macd_strat.RenkoMACDStrategy(),
         renko_obv_strat.RenkoOBVStrategy(),
         sma_strat.SMACrossoverStrategy(fast_sma=10, slow_sma=25),
-        ml_forecast_strat.MLForecastStrategy(train_ratio=0.7, n_lags=4),
+        ml_forecast_strat.MLForecastStrategy(train_ratio=0.7, n_lags=4, step_size=30),
     ]:
-        out = strat.run(df_ind, fee_bps=5.0)
-        assert "signal" in out.columns
-        assert "ret" in out.columns
+        sig_df = strat.generate_signals(df_ind)
+        assert "target_position" in sig_df.columns
+        assert set(sig_df["target_position"].unique()).issubset({-1, 0, 1})
+
+        out = strat.run(df_ind, fee_bps=5.0, slippage_bps=2.0)
+        assert {"position", "signal", "ret", "turnover"}.issubset(set(out.columns))
         assert not out["ret"].isna().any()
 
 
