@@ -1,40 +1,79 @@
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
-from stocktrends import Renko
 
 import transformer.indicators as indicator
+
+
+def _build_renko_bricks(dates, closes, brick_size):
+    """Build standard Renko bricks purely in NumPy/Pandas (no deprecated stocktrends dependency)."""
+    brick = float(brick_size)
+    if brick <= 0.0:
+        raise ValueError("brick_size must be positive")
+    if len(closes) == 0:
+        return pd.DataFrame(columns=["date", "open", "high", "low", "close", "uptrend"])
+
+    rows = []
+    prev_close = float(closes[0])
+    # Seed initial reference brick
+    rows.append(
+        {
+            "date": dates[0],
+            "open": prev_close,
+            "high": prev_close,
+            "low": prev_close,
+            "close": prev_close,
+            "uptrend": True,
+        }
+    )
+
+    for dt_val, c_val in zip(dates[1:], closes[1:]):
+        price = float(c_val)
+        if np.isnan(price):
+            continue
+        diff = price - prev_close
+        if abs(diff) >= brick:
+            num_bricks = int(abs(diff) // brick)
+            direction = 1 if diff > 0 else -1
+            for _ in range(num_bricks):
+                b_open = prev_close
+                b_close = prev_close + direction * brick
+                rows.append(
+                    {
+                        "date": dt_val,
+                        "open": b_open,
+                        "high": max(b_open, b_close),
+                        "low": min(b_open, b_close),
+                        "close": b_close,
+                        "uptrend": direction > 0,
+                    }
+                )
+                prev_close = b_close
+
+    return pd.DataFrame(rows)
 
 
 def renko_data(data_f, brick_size=4):
     """Convert OHLC data into Renko bricks with a fixed brick size."""
     df = data_f.copy()
-    df.reset_index(inplace=True)
-    if "VOLUME" in df.columns:
-        df = df.drop(columns=["VOLUME"])
-    df = df.iloc[:, :5]
-    df.columns = ["date", "open", "high", "low", "close"]
-    renko_obj = Renko(df)
-    renko_obj.brick_size = brick_size
-    return renko_obj.get_ohlc_data()
+    dates = df.index.to_numpy()
+    closes = df["CLOSE"].to_numpy(dtype=float)
+    return _build_renko_bricks(dates, closes, brick_size=brick_size)
 
 
 def renko_dfr(data_f, atr_period=120):
     """Convert OHLCV data into ATR-sized Renko bricks with consecutive `bar_num` counter."""
     df = data_f.copy()
-    df.reset_index(inplace=True)
-    df = df.iloc[:, :6]
-    df.columns = ["date", "open", "high", "low", "close", "volume"]
+    if df.empty:
+        return pd.DataFrame(columns=["date", "open", "high", "low", "close", "uptrend", "bar_num"])
 
-    atr_series = indicator.atr(data_f, min(atr_period, max(1, len(data_f) - 1))).dropna()
+    atr_series = indicator.atr(df, min(atr_period, max(1, len(df) - 1))).dropna()
     atr_val = float(atr_series.iloc[-1]) if not atr_series.empty else 1.0
     brick_size = max(0.5, round(atr_val, 0))
 
-    renko_obj = Renko(df)
-    renko_obj.brick_size = brick_size
-    renko_df = renko_obj.get_ohlc_data()
+    renko_df = _build_renko_bricks(df.index.to_numpy(), df["CLOSE"].to_numpy(dtype=float), brick_size=brick_size)
 
-    raw_dir = np.where(renko_df["uptrend"] == True, 1, np.where(renko_df["uptrend"] == False, -1, 0))
+    raw_dir = np.where(renko_df["uptrend"].to_numpy(dtype=bool), 1, -1)
     bar_num = np.zeros(len(raw_dir), dtype=int)
     for i in range(len(raw_dir)):
         if i > 0 and ((raw_dir[i] > 0 and bar_num[i - 1] > 0) or (raw_dir[i] < 0 and bar_num[i - 1] < 0)):
@@ -44,6 +83,7 @@ def renko_dfr(data_f, atr_period=120):
 
     renko_df["bar_num"] = bar_num
     renko_df.drop_duplicates(subset="date", keep="last", inplace=True)
+    renko_df.reset_index(drop=True, inplace=True)
     return renko_df
 
 
