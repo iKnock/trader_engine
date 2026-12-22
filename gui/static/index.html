@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>trader_engine — Quantitative Research & Execution Workstation</title>
+  <meta name="description" content="Backtesting, SQL EDA, walk-forward ML tuning, MLOps registry, drift monitoring, multi-agent risk review, and safety-gated execution for trader_engine." />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <p class="brand-title">trader_engine</p>
+        <p class="brand-sub">Quant Research &amp; Execution</p>
+      </div>
+
+      <nav class="nav" aria-label="Workspaces">
+        <button class="nav-btn active" data-section="backtest" id="nav-backtest">Backtest Lab</button>
+        <button class="nav-btn" data-section="eda" id="nav-eda">SQL Data Audit</button>
+        <button class="nav-btn" data-section="mlops" id="nav-mlops">ML Tuning &amp; MLOps</button>
+        <button class="nav-btn" data-section="agents" id="nav-agents">Agent Risk Review</button>
+        <button class="nav-btn" data-section="execution" id="nav-execution">Execution &amp; Kill Switch</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-row">
+          <span>Kill Switch</span>
+          <span id="sb-kill-status" class="badge badge-ok">OFF</span>
+        </div>
+        <div class="status-row">
+          <span>Live Env Gate</span>
+          <span id="sb-live-status" class="badge badge-neutral">LOCKED</span>
+        </div>
+        <div class="status-row">
+          <span>Exchange Keys</span>
+          <span id="sb-keys-status" class="badge badge-neutral">UNSET</span>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="page-title">Backtest &amp; Benchmark Lab</h1>
+          <p id="page-subtitle">Evaluate rule-based, ML, and meta-labeled strategies through the centralized BacktestEngine.</p>
+        </div>
+        <div class="global-controls">
+          <div class="field">
+            <label for="global-source">Data Source</label>
+            <select id="global-source">
+              <option value="csv" selected>Local CSV</option>
+              <option value="questdb">QuestDB</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="global-csv">Dataset CSV</label>
+            <select id="global-csv"></select>
+          </div>
+          <div class="field">
+            <label for="global-timeframe">Timeframe</label>
+            <select id="global-timeframe">
+              <option value="5m">5m</option>
+              <option value="15m" selected>15m</option>
+              <option value="30m">30m</option>
+              <option value="1h">1h</option>
+              <option value="1d">1d</option>
+            </select>
+          </div>
+        </div>
+      </header>
+
+      <!-- SECTION 1: BACKTEST LAB -->
+      <section id="section-backtest" class="section active">
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Backtest Configuration</h2>
+            <button id="btn-run-backtest" class="btn btn-primary">Run Backtest</button>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="bt-fee">Fee (bps / side)</label>
+              <input type="number" id="bt-fee" value="5" step="0.5" min="0" />
+            </div>
+            <div class="field">
+              <label for="bt-slippage">Slippage (bps / side)</label>
+              <input type="number" id="bt-slippage" value="2" step="0.5" min="0" />
+            </div>
+            <div class="field">
+              <label for="bt-rf">Risk-Free Rate</label>
+              <input type="number" id="bt-rf" value="0.025" step="0.005" />
+            </div>
+            <div class="field">
+              <label for="bt-asset-class">Asset Class</label>
+              <select id="bt-asset-class">
+                <option value="crypto" selected>Crypto (24/7)</option>
+                <option value="equity">Equity (252d)</option>
+              </select>
+            </div>
+          </div>
+          <div id="bt-strategies" class="checkbox-group"></div>
+        </div>
+
+        <div class="kpi-strip">
+          <div class="metric-box">
+            <div class="metric-label">Top Strategy</div>
+            <div class="metric-value" id="bt-top-name">—</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">Top Sharpe</div>
+            <div class="metric-value" id="bt-top-sharpe">—</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">Buy &amp; Hold Return</div>
+            <div class="metric-value" id="bt-bh-ret">—</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">Latest Renko+MACD</div>
+            <div class="metric-value" id="bt-latest-sig">—</div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Cumulative Equity Curves (vs Buy &amp; Hold)</h2>
+          </div>
+          <div class="chart-box">
+            <canvas id="equity-canvas"></canvas>
+          </div>
+          <div id="equity-legend" class="legend"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Strategy KPI Comparison</h2>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Strategy</th>
+                  <th class="num">Total Ret</th>
+                  <th class="num">CAGR</th>
+                  <th class="num">Volatility</th>
+                  <th class="num">Sharpe</th>
+                  <th class="num">Sortino</th>
+                  <th class="num">Max DD</th>
+                  <th class="num">Win Rate</th>
+                  <th class="num">Profit Factor</th>
+                  <th class="num">Exposure</th>
+                  <th class="num">Trades</th>
+                </tr>
+              </thead>
+              <tbody id="bt-kpi-body">
+                <tr><td colspan="11" style="color: var(--text-secondary);">Run a backtest to populate KPIs.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 2: SQL DATA AUDIT -->
+      <section id="section-eda" class="section">
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">SQL Data Quality &amp; Exploratory Analysis</h2>
+            <button id="btn-run-eda" class="btn btn-primary">Run SQL Audit</button>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="eda-outlier">Return Outlier Threshold (e.g. 0.05 = 5%)</label>
+              <input type="number" id="eda-outlier" value="0.05" step="0.01" min="0.001" />
+            </div>
+          </div>
+        </div>
+
+        <div class="kpi-strip">
+          <div class="metric-box"><div class="metric-label">Total Bars</div><div class="metric-value" id="eda-rows">—</div></div>
+          <div class="metric-box"><div class="metric-label">Duplicates</div><div class="metric-value" id="eda-dups">—</div></div>
+          <div class="metric-box"><div class="metric-label">OHLC Anomalies</div><div class="metric-value" id="eda-anom">—</div></div>
+          <div class="metric-box"><div class="metric-label">Missing Gaps</div><div class="metric-value" id="eda-gaps">—</div></div>
+          <div class="metric-box"><div class="metric-label">Return Outliers</div><div class="metric-value" id="eda-outliers">—</div></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-header"><h2 class="panel-title">Hourly UTC Average Volatility (%)</h2></div>
+            <div class="chart-box"><canvas id="eda-hourly-canvas"></canvas></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header"><h2 class="panel-title">Top Return Outliers &amp; Missing Gaps</h2></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Timestamp (UTC)</th><th>Type</th><th class="num">Value</th></tr></thead>
+                <tbody id="eda-events-body">
+                  <tr><td colspan="3" style="color: var(--text-secondary);">Run SQL audit to inspect anomalies.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 3: ML TUNING & MLOPS -->
+      <section id="section-mlops" class="section">
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Purged Walk-Forward Hyperparameter &amp; Threshold Tuning</h2>
+            <button id="btn-run-tune" class="btn btn-primary">Run Walk-Forward Tuning</button>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="tune-primary">Primary Strategy</label>
+              <select id="tune-primary">
+                <option value="renko_macd" selected>renko_macd</option>
+                <option value="breakout">breakout</option>
+                <option value="renko_obv">renko_obv</option>
+                <option value="sma_crossover">sma_crossover</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="tune-models">Model Types (comma-separated)</label>
+              <input type="text" id="tune-models" value="logreg, gboost" />
+            </div>
+            <div class="field">
+              <label for="tune-thresholds">Probability Thresholds</label>
+              <input type="text" id="tune-thresholds" value="0.45, 0.50, 0.55, 0.60" />
+            </div>
+            <div class="field">
+              <label><input type="checkbox" id="tune-register" checked /> Register Best Model to Registry</label>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header"><h2 class="panel-title">Out-of-Sample Tuning Leaderboard</h2></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Model</th><th class="num">Threshold</th><th class="num">ROC-AUC</th>
+                  <th class="num">Precision</th><th class="num">Recall</th><th class="num">F1</th>
+                  <th class="num">Sharpe</th><th class="num">Max DD</th><th class="num">Trades</th>
+                </tr>
+              </thead>
+              <tbody id="tune-body">
+                <tr><td colspan="9" style="color: var(--text-secondary);">Run tuning to view ranked candidates.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">Model Registry Versions</h2>
+              <button id="btn-refresh-registry" class="btn btn-secondary">Refresh</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Model</th><th>Ver</th><th>Commit</th><th class="num">Sharpe</th><th class="num">F1</th></tr></thead>
+                <tbody id="registry-body">
+                  <tr><td colspan="5" style="color: var(--text-secondary);">No models registered yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">PSI Feature Drift Monitor</h2>
+              <button id="btn-run-drift" class="btn btn-secondary">Check Drift</button>
+            </div>
+            <div style="margin-bottom: 10px;">
+              Status: <span id="drift-status" class="badge badge-neutral">NOT CHECKED</span>
+              <span id="drift-max-psi" style="margin-left: 10px; font-family: var(--font-mono); font-size: 12px;"></span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Feature</th><th class="num">PSI</th><th>State</th></tr></thead>
+                <tbody id="drift-body">
+                  <tr><td colspan="3" style="color: var(--text-secondary);">Click Check Drift to compare train vs recent features.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 4: 2-AGENT RESEARCH & RISK ANALYST -->
+      <section id="section-agents" class="section">
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">2-Agent Research &amp; Risk Review (Analyst &rarr; Risk Reviewer)</h2>
+            <button id="btn-run-agents" class="btn btn-primary">Run Agent Review</button>
+          </div>
+          <p style="margin: 0; color: var(--text-secondary); font-size: 13px;">
+            Runs SQL EDA, full strategy backtests, TF-IDF retrieval over past reports, and PSI drift monitoring to emit a grounded stakeholder recommendation memo.
+          </p>
+        </div>
+
+        <div class="kpi-strip">
+          <div class="metric-box"><div class="metric-label">Risk Verdict</div><div class="metric-value" id="ag-verdict">—</div></div>
+          <div class="metric-box"><div class="metric-label">Best Strategy</div><div class="metric-value" id="ag-best">—</div></div>
+          <div class="metric-box"><div class="metric-label">Drift Status</div><div class="metric-value" id="ag-drift">—</div></div>
+          <div class="metric-box"><div class="metric-label">Retrieved Past Reports</div><div class="metric-value" id="ag-rag">—</div></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header"><h2 class="panel-title">Executive Risk Memo</h2></div>
+          <pre id="ag-memo" class="memo-box">Run the 2-Agent Review to generate a grounded executive memo.</pre>
+        </div>
+      </section>
+
+      <!-- SECTION 5: EXECUTION & KILL SWITCH -->
+      <section id="section-execution" class="section">
+        <div class="kpi-strip">
+          <div class="metric-box"><div class="metric-label">Paper Cash</div><div class="metric-value" id="ex-cash">—</div></div>
+          <div class="metric-box"><div class="metric-label">Paper Position</div><div class="metric-value" id="ex-pos">—</div></div>
+          <div class="metric-box"><div class="metric-label">Peak Equity</div><div class="metric-value" id="ex-peak">—</div></div>
+          <div class="metric-box">
+            <div class="metric-label">Emergency Kill Switch</div>
+            <div style="margin-top: 4px;">
+              <button id="btn-toggle-kill" class="btn btn-danger">Activate Kill Switch</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Execute Latest Strategy Signal</h2>
+            <button id="btn-run-exec" class="btn btn-primary">Evaluate &amp; Execute</button>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="ex-mode">Execution Mode</label>
+              <select id="ex-mode">
+                <option value="paper" selected>Paper Trading (SQLite, Safe Default)</option>
+                <option value="dry-run">Dry-Run (Log Only, No Exchange Call)</option>
+                <option value="live">LIVE REAL MONEY (Multi-Gate Locked)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ex-strategy">Strategy</label>
+              <select id="ex-strategy">
+                <option value="renko_macd" selected>renko_macd</option>
+                <option value="meta_renko_macd">meta_renko_macd</option>
+                <option value="breakout">breakout</option>
+                <option value="renko_obv">renko_obv</option>
+                <option value="sma_crossover">sma_crossover</option>
+                <option value="ml_ridge">ml_ridge</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ex-symbol">Symbol</label>
+              <input type="text" id="ex-symbol" value="BTC/EUR" />
+            </div>
+            <div class="field">
+              <label for="ex-notional">Max Order Notional</label>
+              <input type="number" id="ex-notional" value="250" min="1" step="10" />
+            </div>
+          </div>
+
+          <div id="live-gate-panel" class="live-gate-box" style="display: none;">
+            <strong>REAL-MONEY LIVE EXECUTION GATE</strong>
+            <p style="margin: 6px 0 10px; font-size: 12.5px;">
+              Live orders require <code>TRADER_ALLOW_LIVE_ORDERS=YES_I_UNDERSTAND_REAL_MONEY</code> and exchange API keys in the server environment, plus explicit confirmation below.
+            </p>
+            <div class="form-grid">
+              <div class="field">
+                <label><input type="checkbox" id="ex-confirm-live" /> I confirm I want to send a REAL order</label>
+              </div>
+              <div class="field">
+                <label for="ex-approval-phrase">Type <code>EXECUTE</code> to authorize</label>
+                <input type="text" id="ex-approval-phrase" placeholder="EXECUTE" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Paper Order Audit Trail</h2>
+            <button id="btn-refresh-exec" class="btn btn-secondary">Refresh</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Timestamp</th><th>Mode</th><th>Symbol</th><th>Side</th>
+                  <th class="num">Qty</th><th class="num">Fill Price</th><th class="num">Fee</th><th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="ex-orders-body">
+                <tr><td colspan="8" style="color: var(--text-secondary);">No orders recorded yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
