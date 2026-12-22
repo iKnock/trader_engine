@@ -18,9 +18,10 @@ def _load_df_into_sqlite(df: pd.DataFrame) -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     work = df.copy()
     ts = pd.to_datetime(work.index, utc=True)
+    ts_ms = ((ts - pd.Timestamp("1970-01-01", tz="UTC")) // pd.Timedelta("1ms")).astype("int64")
     sql_df = pd.DataFrame(
         {
-            "ts_ms": (ts.astype("int64") // 10**6),
+            "ts_ms": ts_ms,
             "ts_iso": ts.strftime("%Y-%m-%d %H:%M:%S"),
             "hour_utc": ts.hour,
             "open": work["OPEN"].astype(float).to_numpy(),
